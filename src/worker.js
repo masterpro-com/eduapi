@@ -567,7 +567,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.7.0-d1',
+          version: '1.7.2-d1',
           counts,
         }, 200, 15);
       }
@@ -788,7 +788,11 @@ export default {
           isNew
         );
         if (state === 'app') {
-          return Response.redirect(`articleedu://auth?token=${encodeURIComponent(sessionToken)}`, 302);
+          const tok = encodeURIComponent(sessionToken);
+          const intentUrl = `intent://auth?token=${tok}#Intent;scheme=articleedu;package=online.uzarticle.edu;end`;
+          const schemeUrl = `articleedu://auth?token=${tok}`;
+          const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Article Edu</title></head><body style="margin:0;background:#0b1120;color:#f8fafc;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh"><p>Opening Article Edu...</p><script>window.location.replace(${JSON.stringify(intentUrl)});setTimeout(function(){window.location.replace(${JSON.stringify(schemeUrl)});},400);</script></body></html>`;
+          return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
         }
         return Response.redirect(`https://myaccount.uzarticle.online/#token=${encodeURIComponent(sessionToken)}`, 302);
       }
