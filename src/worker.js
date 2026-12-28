@@ -32,10 +32,153 @@ const DEFAULT_ROOMS = [
   { id: 'wallet_bot', title: 'Wallet Bot', subtitle: 'Coins & transactions', type: 'bot' },
 ];
 
+
+const RESERVED_USERNAMES = new Set([
+  'admin', 'administrator', 'root', 'system', 'support', 'help', 'official', 'staff',
+  'mod', 'moderator', 'security', 'verify', 'verified', 'article', 'uzarticle',
+  'articleedu', 'uzfps', 'uzfpsai', 'api', 'eduapi', 'myaccount', 'wallet', 'news', 'bot',
+  'google', 'youtube', 'telegram', 'meta', 'facebook', 'instagram', 'whatsapp', 'tiktok',
+  'apple', 'microsoft', 'openai', 'gemini', 'chatgpt', 'claude', 'twitter', 'x',
+  'amazon', 'netflix', 'spotify', 'discord', 'github', 'cloudflare', 'click', 'payme',
+  'uzum', 'humo', 'uzcard'
+]);
+
+const STARTER_ARTICLES = [
+  {
+    id: 'starter_ielts_reading_1',
+    slug: 'ielts-reading-skimming-scanning',
+    title: 'IELTS Reading: Mastering Skimming and Scanning',
+    excerpt: 'Save 15 minutes on Reading Passages 2 and 3 with structured paragraph mapping and keyword tracking.',
+    content: 'Start every passage by reading the title, subtitles, and first sentence of each paragraph in under 2 minutes. Underline names, dates, numbers, and capitalized terms while skimming so you can jump straight to evidence when solving True/False/Not Given or Matching Headings questions. Always match meaning rather than copying exact words—IELTS relies heavily on paraphrasing and synonyms.',
+    level: 'B2 · Reading',
+    created_at: '2026-12-28T00:00:00Z'
+  },
+  {
+    id: 'starter_vocab_1',
+    slug: 'band-8-academic-vocabulary',
+    title: '20 High-Impact Academic Words for Band 7.5+',
+    excerpt: 'Replace repetitive verbs like "get", "show", and "good" with precise academic collocations.',
+    content: 'Core upgrades for Writing Task 2: resilient (able to recover quickly), pragmatic (practical and realistic), mitigate (make less severe), coherent (logical and clear), exacerbate (make worse), ubiquitous (found everywhere), substantial (large in amount), and foster (encourage development). Practice writing one sentence per word linked to education, technology, or environment.',
+    level: 'C1 · Vocabulary',
+    created_at: '2026-12-27T00:00:00Z'
+  },
+  {
+    id: 'starter_writing_1',
+    slug: 'ielts-writing-task-2-structure',
+    title: 'Writing Task 2 Blueprint: 4 Paragraphs That Score 7+',
+    excerpt: 'A repeatable essay skeleton for Opinion, Discussion, and Problem-Solution prompts.',
+    content: 'Paragraph 1 (Introduction, 2 sentences): Paraphrase the prompt and state your clear thesis. Paragraph 2 (Body 1, 4–5 sentences): Topic sentence, explanation, concrete example, and link back. Paragraph 3 (Body 2, 4–5 sentences): Second main argument with balanced reasoning. Paragraph 4 (Conclusion, 2 sentences): Restate your thesis in fresh words without adding new ideas.',
+    level: 'B2 · Writing',
+    created_at: '2026-12-26T00:00:00Z'
+  }
+];
+
+const STARTER_GRAMMAR = [
+  {
+    id: 'starter_gram_1',
+    title: 'Conditionals (Zero, First, Second, Third)',
+    level: 'B1–B2',
+    summary: 'How to choose the right "if" structure for facts, real possibilities, and past regrets.',
+    content: 'Zero: If + present, present (general truths). First: If + present, will + verb (real future). Second: If + past, would + verb (unreal present/future). Third: If + had + V3, would have + V3 (past regret). Mixing these clearly boosts Grammatical Range in Speaking Part 3.'
+  },
+  {
+    id: 'starter_gram_2',
+    title: 'Articles: a, an, the, and Zero Article',
+    level: 'A2–B2',
+    summary: 'Fix the most common error made by Uzbek learners in IELTS essays.',
+    content: 'Use "a/an" for a singular countable noun mentioned for the first time. Use "the" when both listener and speaker know the specific item (the sun, the report we read). Use zero article for general plurals and uncountable nouns (Education matters, Cars cause traffic).'
+  }
+];
+
+const STARTER_LISTENING = [
+  {
+    id: 'starter_lis_1',
+    title: 'Section 1 Practice: Hotel & Course Booking',
+    level: 'A2–B1',
+    description: 'Focus on spelling names, dates, postcodes, and catching self-corrections like "Oh sorry, I meant Tuesday."',
+    audio_url: ''
+  },
+  {
+    id: 'starter_lis_2',
+    title: 'Section 4 Strategy: Following Academic Lectures',
+    level: 'B2–C1',
+    description: 'Listen for signpost phrases such as "firstly", "however", "in contrast", and "the key point is" to track transitions.',
+    audio_url: ''
+  }
+];
+
+async function generateAutoUsername(env) {
+  for (let i = 0; i < 12; i++) {
+    const num = Math.floor(1000 + Math.random() * 90000);
+    const candidate = `article_user${num}`;
+    const exists = await env.DB.prepare('SELECT id FROM users WHERE lower(username) = ? LIMIT 1').bind(candidate).first();
+    if (!exists) return candidate;
+  }
+  return `article_user${Date.now().toString().slice(-6)}`;
+}
+
+async function getAdminSession(request, env) {
+  const tok = String(request.headers.get('X-Admin-Token') || '').trim();
+  if (!tok) return null;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT a.token, a.user_id, a.expires_at, u.role
+       FROM admin_sessions a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.token = ?
+       LIMIT 1`
+    ).bind(tok).first();
+    if (!row || row.role !== 'admin') return null;
+    if (new Date(row.expires_at).getTime() < Date.now()) {
+      await env.DB.prepare('DELETE FROM admin_sessions WHERE token = ?').bind(tok).run();
+      return null;
+    }
+    return row;
+  } catch {
+    return null;
+  }
+}
+
+function buildAdminPanelHtml(adminToken, expiresAt) {
+  const badgeSvg = '<svg width="16" height="16" viewBox="0 0 24 24" style="vertical-align:middle;margin-left:4px"><defs><linearGradient id="tgV" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2AABEE"/><stop offset="100%" stop-color="#229ED9"/></linearGradient></defs><path fill="url(#tgV)" d="M12 1.8l2.5 1.8 3.1-.3 1.4 2.8 2.8 1.4-.3 3.1L23.3 13l-1.8 2.5.3 3.1-2.8 1.4-1.4 2.8-3.1-.3L12 24.3l-2.5-1.8-3.1.3-1.4-2.8-2.8-1.4.3-3.1L.7 13l1.8-2.5-.3-3.1 2.8-1.4 1.4-2.8 3.1.3z" transform="scale(0.92) translate(1,0)"/><path fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M7.8 12.6l2.8 2.8 5.8-6"/></svg>';
+  return `
+<div class="card" style="border-color:rgba(42,171,238,0.45)">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+    <div>
+      <h2 style="margin:0">Temporary Admin Panel ${badgeSvg}</h2>
+      <p class="sub" style="margin:4px 0 0">Session expires: ${expiresAt.slice(11,16)} UTC. Exiting wipes this panel & revokes the temporary key.</p>
+    </div>
+    <button class="btn danger sm" onclick="window.__exitAdmin && window.__exitAdmin()">Exit Admin</button>
+  </div>
+  <hr style="border:0;border-top:1px solid rgba(148,163,184,0.2);margin:14px 0" />
+  <h3 style="margin:0 0 8px;font-size:14px">Create Verified + Premium Account / Channel</h3>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+    <input id="admName" placeholder="Full Name or Channel" />
+    <input id="admUser" placeholder="@username (reserved allowed)" />
+    <input id="admEmail" placeholder="email@example.com" />
+    <input id="admPass" type="password" placeholder="Password (min 6)" />
+  </div>
+  <button class="btn" onclick="window.__admCreateUser()">Create Verified + Premium</button>
+  <div id="admMsg" class="msg"></div>
+  <h3 style="margin:18px 0 8px;font-size:14px">Publish Content (Article / Grammar / Listening)</h3>
+  <select id="admCol" style="width:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(148,163,184,0.2);border-radius:12px;padding:10px;margin-bottom:8px">
+    <option value="articles">Article / Reading / Vocabulary</option>
+    <option value="grammar">Grammar Lesson</option>
+    <option value="listening">Listening Item</option>
+  </select>
+  <input id="admTitle" placeholder="Title" style="margin-bottom:8px" />
+  <input id="admLevel" placeholder="Level (e.g. B2 · Reading)" style="margin-bottom:8px" />
+  <textarea id="admBody" rows="3" placeholder="Content body..."></textarea>
+  <button class="btn secondary" onclick="window.__admPublish()">Publish to D1</button>
+  <h3 style="margin:18px 0 8px;font-size:14px">Users</h3>
+  <div id="admUsers"><p class="sub">Loading...</p></div>
+</div>`;
+}
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Sync-Secret',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Sync-Secret, X-Admin-Token',
 };
 
 function json(data, status = 200, cacheSec = 0) {
@@ -89,6 +232,7 @@ function publicUser(row) {
     avatar_url: row.avatar_url || '',
     bio: row.bio || '',
     verified: Boolean(row.verified),
+    is_premium: Boolean(row.is_premium),
     created_at: row.created_at,
   };
 }
@@ -150,13 +294,24 @@ function isSyncAuthorized(request, env) {
 async function getSessionUser(request, env) {
   const token = extractBearer(request);
   if (!token) return null;
-  const row = await env.DB.prepare(
-    `SELECT u.id, u.name, u.username, u.email, u.phone, u.avatar_url, u.bio, u.verified, u.role, u.created_at
-     FROM sessions s
-     JOIN users u ON u.id = s.user_id
-     WHERE s.token = ?
-     LIMIT 1`
-  ).bind(token).first();
+  let row = null;
+  try {
+    row = await env.DB.prepare(
+      `SELECT u.id, u.name, u.username, u.email, u.phone, u.avatar_url, u.bio, u.verified, u.is_premium, u.role, u.created_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token = ?
+       LIMIT 1`
+    ).bind(token).first();
+  } catch {
+    row = await env.DB.prepare(
+      `SELECT u.id, u.name, u.username, u.email, u.phone, u.avatar_url, u.bio, u.verified, 0 AS is_premium, u.role, u.created_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token = ?
+       LIMIT 1`
+    ).bind(token).first();
+  }
   if (!row) return null;
   return { token, user: row };
 }
@@ -165,9 +320,15 @@ async function readCollection(env, collection, limit = 500) {
   const { results } = await env.DB.prepare(
     'SELECT payload_json FROM content_items WHERE collection = ? ORDER BY updated_at DESC LIMIT ?'
   ).bind(collection, limit).all();
-  return (results || []).map((r) => {
+  const rows = (results || []).map((r) => {
     try { return JSON.parse(r.payload_json); } catch { return null; }
   }).filter(Boolean);
+  if (rows.length === 0) {
+    if (collection === 'articles') return STARTER_ARTICLES;
+    if (collection === 'grammar') return STARTER_GRAMMAR;
+    if (collection === 'listening') return STARTER_LISTENING;
+  }
+  return rows;
 }
 
 async function getCounts(env) {
@@ -361,7 +522,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.4.0-d1',
+          version: '1.5.0-d1',
           counts,
         }, 200, 15);
       }
@@ -516,7 +677,7 @@ export default {
         const email = normalizeEmail(body?.email);
         const password = String(body?.password || '');
         const rawUsername = String(body?.username || '').trim();
-        const username = rawUsername ? normalizeUsername(rawUsername) : '';
+        const username = rawUsername ? normalizeUsername(rawUsername) : await generateAutoUsername(env);
         const avatarUrl = sanitizeAvatarUrl(body?.avatar_url || '');
 
         if (!name || !email || !email.includes('@')) {
@@ -527,6 +688,9 @@ export default {
         }
         if (username && !isValidUsername(username)) {
           return json({ ok: false, error: 'Username must be 3-24 characters (a-z, 0-9, _)' }, 400);
+        }
+        if (rawUsername && RESERVED_USERNAMES.has(username)) {
+          return json({ ok: false, error: 'This username is reserved' }, 403);
         }
 
         const dupEmail = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(email).first();
@@ -569,18 +733,21 @@ export default {
 
         let row = null;
         if (identifier.includes('@') && !identifier.startsWith('@')) {
-          row = await env.DB.prepare('SELECT * FROM users WHERE email = ? LIMIT 1').bind(identifier).first();
+          row = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ? LIMIT 1').bind(identifier).first();
         } else {
           const uname = normalizeUsername(identifier);
           row = await env.DB.prepare('SELECT * FROM users WHERE lower(username) = ? LIMIT 1').bind(uname).first();
         }
 
-        if (!row || !row.salt || !row.pass_hash) {
-          return json({ ok: false, error: 'Invalid email or password' }, 401);
+        if (!row) {
+          return json({ ok: false, error: 'Account not found. Please register first.' }, 401);
+        }
+        if (!row.salt || !row.pass_hash) {
+          return json({ ok: false, error: 'Password is not set for this account yet.' }, 401);
         }
         const computed = await hashPassword(password, row.salt);
         if (!timingSafeEqual(computed, row.pass_hash)) {
-          return json({ ok: false, error: 'Invalid email or password' }, 401);
+          return json({ ok: false, error: 'Incorrect password.' }, 401);
         }
 
         const token = await createSessionWithAlert(env, request, row.id, body, false);
@@ -594,6 +761,120 @@ export default {
           await env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run();
         }
         return json({ ok: true });
+      }
+
+      // ── Ephemeral Admin Panel (loaded only for role=admin, wiped on Exit) ─
+      if (path === '/v1/admin/session' && request.method === 'POST') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        if (session.user.role !== 'admin') return json({ ok: false, error: 'Admin access required' }, 403);
+        const adminToken = `adm_${randomHex(24)}`;
+        const createdAt = nowIso();
+        const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+        await env.DB.prepare(
+          'INSERT INTO admin_sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)'
+        ).bind(adminToken, session.user.id, createdAt, expiresAt).run();
+        return json({
+          ok: true,
+          admin_token: adminToken,
+          expires_at: expiresAt,
+          panel_html: buildAdminPanelHtml(adminToken, expiresAt),
+        });
+      }
+
+      if (path === '/v1/admin/exit' && request.method === 'POST') {
+        const tok = String(request.headers.get('X-Admin-Token') || '').trim();
+        if (tok) {
+          await env.DB.prepare('DELETE FROM admin_sessions WHERE token = ?').bind(tok).run().catch(() => {});
+        }
+        return json({ ok: true, exited: true });
+      }
+
+      if (path === '/v1/admin/users' && request.method === 'GET') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Temporary admin session expired or invalid' }, 401);
+        let results = [];
+        try {
+          ({ results } = await env.DB.prepare(
+            'SELECT id, name, username, email, verified, is_premium, role, created_at FROM users ORDER BY created_at DESC LIMIT 100'
+          ).all());
+        } catch {
+          ({ results } = await env.DB.prepare(
+            'SELECT id, name, username, email, verified, 0 AS is_premium, role, created_at FROM users ORDER BY created_at DESC LIMIT 100'
+          ).all());
+        }
+        return json({ ok: true, users: results || [] });
+      }
+
+      if (path === '/v1/admin/users' && request.method === 'POST') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Temporary admin session expired or invalid' }, 401);
+        const body = await request.json().catch(() => null);
+        const name = String(body?.name || '').trim().slice(0, 80);
+        const email = normalizeEmail(body?.email);
+        const password = String(body?.password || '');
+        const rawUsername = String(body?.username || '').trim();
+        const username = rawUsername ? normalizeUsername(rawUsername) : await generateAutoUsername(env);
+        if (!name || !email || !email.includes('@') || password.length < 6) {
+          return json({ ok: false, error: 'Name, valid email, and password (min 6) are required' }, 400);
+        }
+        const id = `usr_${randomHex(8)}`;
+        const salt = randomHex(16);
+        const passHash = await hashPassword(password, salt);
+        const ts = nowIso();
+        // Admin-created accounts automatically receive verified=1 & is_premium=1, and bypass RESERVED_USERNAMES
+        try {
+          await env.DB.prepare(
+            `INSERT INTO users (id, name, username, email, phone, avatar_url, bio, verified, is_premium, role, salt, pass_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, '', '', '', 1, 1, 'user', ?, ?, ?, ?)`
+          ).bind(id, name, username, email, salt, passHash, ts, ts).run();
+        } catch (e) {
+          return json({ ok: false, error: String(e?.message || e) }, 400);
+        }
+        return json({ ok: true, user: { id, name, username, email, verified: true, is_premium: true, role: 'user' } }, 201);
+      }
+
+      const admUserMatch = path.match(/^\/v1\/admin\/users\/([^/]+)$/);
+      if (admUserMatch && request.method === 'PATCH') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Temporary admin session expired or invalid' }, 401);
+        const targetId = decodeURIComponent(admUserMatch[1]);
+        const body = await request.json().catch(() => null);
+        const row = await env.DB.prepare('SELECT id, verified, role FROM users WHERE id = ?').bind(targetId).first();
+        if (!row) return json({ ok: false, error: 'User not found' }, 404);
+        const verified = body?.verified !== undefined ? (body.verified ? 1 : 0) : row.verified;
+        const isPremium = body?.is_premium !== undefined ? (body.is_premium ? 1 : 0) : 0;
+        const role = body?.role ? String(body.role).slice(0, 20) : row.role;
+        try {
+          await env.DB.prepare(
+            'UPDATE users SET verified = ?, is_premium = ?, role = ?, updated_at = ? WHERE id = ?'
+          ).bind(verified, isPremium, role, nowIso(), targetId).run();
+        } catch {
+          await env.DB.prepare(
+            'UPDATE users SET verified = ?, role = ?, updated_at = ? WHERE id = ?'
+          ).bind(verified, role, nowIso(), targetId).run();
+        }
+        return json({ ok: true, id: targetId, verified: Boolean(verified), is_premium: Boolean(isPremium), role });
+      }
+
+      if (path === '/v1/admin/content' && request.method === 'POST') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Temporary admin session expired or invalid' }, 401);
+        const body = await request.json().catch(() => null);
+        const col = String(body?.collection || 'articles').trim().toLowerCase();
+        if (!COLLECTIONS.has(col)) return json({ ok: false, error: 'Invalid collection' }, 400);
+        const title = String(body?.title || '').trim();
+        const content = String(body?.content || '').trim();
+        const level = String(body?.level || 'B2').trim();
+        if (!title || !content) return json({ ok: false, error: 'Title and content required' }, 400);
+        const id = `${col}_${randomHex(6)}`;
+        const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || id;
+        const ts = nowIso();
+        const item = { id, slug, title, excerpt: content.slice(0, 140), summary: content.slice(0, 140), content, level, created_at: ts };
+        await env.DB.prepare(
+          'INSERT INTO content_items (collection, item_id, slug, payload_json, updated_at) VALUES (?, ?, ?, ?, ?)'
+        ).bind(col, id, slug, JSON.stringify(item), ts).run();
+        return json({ ok: true, collection: col, item }, 201);
       }
 
       // ── Active Devices / Sessions ──────────────────────────────────────
@@ -694,6 +975,9 @@ export default {
             return json({ ok: false, error: 'Username must be 3-24 characters (a-z, 0-9, _)' }, 400);
           }
           if (username && username !== (session.user.username || '').toLowerCase()) {
+            if (session.user.role !== 'admin' && RESERVED_USERNAMES.has(username)) {
+              return json({ ok: false, error: 'This username is reserved' }, 403);
+            }
             const dup = await env.DB.prepare(
               'SELECT id FROM users WHERE lower(username) = ? AND id <> ?'
             ).bind(username, session.user.id).first();

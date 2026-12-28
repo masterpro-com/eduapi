@@ -11,13 +11,9 @@ binding = "DB"
 database_name = "eduapi_db"
 database_id = "3a2eca52-03c4-44e5-9b4e-5eae2d013e0c"
 
+[[r2_buckets]]
+binding = "MEDIA_R2"
+bucket_name = "article"
+
 [vars]
 MEDIA_BASE_URL = "https://media.uzarticle.online"
-
-# Attach your R2 bucket in Cloudflare Dashboard -> Worker -> Settings -> Bindings:
-#   Variable name: MEDIA_R2
-#   R2 bucket:     (your existing media bucket)
-# Or uncomment below with your exact bucket name:
-# [[r2_buckets]]
-# binding = "MEDIA_R2"
-# bucket_name = "YOUR_R2_BUCKET_NAME"
