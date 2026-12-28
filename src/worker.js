@@ -204,6 +204,19 @@ function buildAdminPanelHtml(adminToken, expiresAt) {
 </div>`;
 }
 
+
+async function ensureWallet(env, userId) {
+  const ts = nowIso();
+  await env.DB.prepare(
+    `INSERT INTO user_wallet (user_id, coins, xp, streak, last_study_date, last_spin_date, updated_at)
+     VALUES (?, 100, 0, 0, '', '', ?)
+     ON CONFLICT(user_id) DO NOTHING`
+  ).bind(userId, ts).run();
+  return env.DB.prepare(
+    'SELECT user_id, coins, xp, streak, last_study_date, last_spin_date, updated_at FROM user_wallet WHERE user_id = ? LIMIT 1'
+  ).bind(userId).first();
+}
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
@@ -554,7 +567,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.5.1-d1',
+          version: '1.6.0-d1',
           counts,
         }, 200, 15);
       }
@@ -1085,6 +1098,67 @@ export default {
           },
           media: authored,
         }, 200, 30);
+      }
+
+      // ── D1 Wallet, Daily Spin, Streak Check-in & Leaderboard ────────────
+      if (path === '/v1/wallet' && request.method === 'GET') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const w = await ensureWallet(env, session.user.id);
+        return json({ ok: true, wallet: w });
+      }
+
+      if (path === '/v1/wallet/spin' && request.method === 'POST') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const w = await ensureWallet(env, session.user.id);
+        const today = nowIso().slice(0, 10);
+        if (w.last_spin_date === today) {
+          return json({ ok: false, error: 'Already spun today. Come back tomorrow!', wallet: w }, 429);
+        }
+        const prizes = [10, 15, 20, 25, 35, 50, 75, 100];
+        const reward = prizes[Math.floor(Math.random() * prizes.length)];
+        const newCoins = Number(w.coins || 0) + reward;
+        const newXp = Number(w.xp || 0) + 20;
+        const ts = nowIso();
+        await env.DB.prepare(
+          'UPDATE user_wallet SET coins = ?, xp = ?, last_spin_date = ?, updated_at = ? WHERE user_id = ?'
+        ).bind(newCoins, newXp, today, ts, session.user.id).run();
+        return json({ ok: true, reward_coins: reward, reward_xp: 20, wallet: { ...w, coins: newCoins, xp: newXp, last_spin_date: today, updated_at: ts } });
+      }
+
+      if (path === '/v1/wallet/checkin' && request.method === 'POST') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const w = await ensureWallet(env, session.user.id);
+        const today = nowIso().slice(0, 10);
+        if (w.last_study_date === today) {
+          return json({ ok: true, already_checked_in: true, wallet: w });
+        }
+        const yest = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+        const newStreak = w.last_study_date === yest ? Number(w.streak || 0) + 1 : 1;
+        const newCoins = Number(w.coins || 0) + 10;
+        const newXp = Number(w.xp || 0) + 15;
+        const ts = nowIso();
+        await env.DB.prepare(
+          'UPDATE user_wallet SET coins = ?, xp = ?, streak = ?, last_study_date = ?, updated_at = ? WHERE user_id = ?'
+        ).bind(newCoins, newXp, newStreak, today, ts, session.user.id).run();
+        return json({ ok: true, already_checked_in: false, reward_coins: 10, reward_xp: 15, wallet: { ...w, coins: newCoins, xp: newXp, streak: newStreak, last_study_date: today, updated_at: ts } });
+      }
+
+      if (path === '/v1/leaderboard' && request.method === 'GET') {
+        try {
+          const { results } = await env.DB.prepare(
+            `SELECT u.id, u.name, u.username, u.verified, u.is_premium, w.coins, w.xp, w.streak
+             FROM user_wallet w
+             JOIN users u ON u.id = w.user_id
+             ORDER BY w.xp DESC, w.streak DESC
+             LIMIT 30`
+          ).all();
+          return json({ ok: true, items: results || [] }, 200, 30);
+        } catch {
+          return json({ ok: true, items: [] }, 200, 15);
+        }
       }
 
       // ── User Actions (Likes / Bookmarks) ────────────────────────────────

@@ -85,3 +85,15 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_exp ON admin_sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS user_wallet (
+  user_id TEXT PRIMARY KEY,
+  coins INTEGER NOT NULL DEFAULT 100,
+  xp INTEGER NOT NULL DEFAULT 0,
+  streak INTEGER NOT NULL DEFAULT 0,
+  last_study_date TEXT NOT NULL DEFAULT '',
+  last_spin_date TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_xp ON user_wallet (xp DESC, streak DESC);
