@@ -9,4 +9,4 @@ routes = [
 [[d1_databases]]
 binding = "DB"
 database_name = "eduapi_db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "3a2eca52-03c4-44e5-9b4e-5eae2d013e0c"
