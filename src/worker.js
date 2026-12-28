@@ -27,7 +27,7 @@ const COLLECTIONS = new Set([
 const DEFAULT_ROOMS = [
   { id: 'official', title: 'Article Official', subtitle: 'Channel & announcements', type: 'channel' },
   { id: 'support', title: 'Support', subtitle: 'help@uzarticle.online', type: 'support' },
-  { id: 'ai_assistant', title: 'AI Assistant', subtitle: 'English & IELTS tutor', type: 'ai' },
+  { id: 'ai_assistant', title: 'UzFPS AI', subtitle: 'English & IELTS tutor', type: 'ai' },
   { id: 'article_bot', title: 'Article Bot', subtitle: 'Notifications & commands', type: 'bot' },
   { id: 'wallet_bot', title: 'Wallet Bot', subtitle: 'Coins & transactions', type: 'bot' },
 ];
@@ -223,7 +223,7 @@ async function generateBotReply(env, roomId, userText) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              system_instruction: { parts: [{ text: 'You are Article AI, a concise, encouraging English and IELTS tutor inside the Article Edu Android app. Reply clearly in 2-5 short sentences.' }] },
+              system_instruction: { parts: [{ text: 'You are UzFPS AI, a concise, encouraging English and IELTS tutor inside the Article Edu Android app. Reply clearly in 2-5 short sentences.' }] },
               contents: [{ parts: [{ text: clean }] }],
             }),
           }
@@ -252,6 +252,65 @@ async function generateBotReply(env, roomId, userText) {
   return null;
 }
 
+const MEDIA_EXT_TYPE = {
+  mp4: 'video', webm: 'video', mov: 'video', m4v: 'video',
+  mp3: 'audio', wav: 'audio', m4a: 'audio', ogg: 'audio',
+  pdf: 'pdf',
+  jpg: 'image', jpeg: 'image', png: 'image', webp: 'image', gif: 'image',
+};
+
+function r2KeyToMediaItem(obj, baseUrl) {
+  const key = String(obj.key || '');
+  const fileName = key.split('/').pop() || key;
+  const ext = (fileName.includes('.') ? fileName.split('.').pop() : '').toLowerCase();
+  const type = MEDIA_EXT_TYPE[ext] || 'video';
+  const cleanTitle = fileName
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const url = `${baseUrl.replace(/\/+$/, '')}/${key.replace(/^\/+/, '')}`;
+  return {
+    id: `r2_${key}`,
+    title: cleanTitle || key,
+    description: `R2 ${type.toUpperCase()} • ${Math.max(1, Math.round((obj.size || 0) / 1024))} KB`,
+    media_url: url,
+    media_type: type,
+    level: 'All Levels',
+    author_name: 'Article Edu',
+    views_count: 0,
+    poster_url: type === 'image' ? url : '',
+    updated_at: obj.uploaded ? new Date(obj.uploaded).toISOString() : nowIso(),
+    source: 'r2',
+  };
+}
+
+async function listCombinedMedia(env) {
+  const d1Items = await readCollection(env, 'media', 500);
+  const seenUrls = new Set(d1Items.map((m) => String(m.media_url || m.url || '').trim()).filter(Boolean));
+  const r2Items = [];
+  if (env.MEDIA_R2 && typeof env.MEDIA_R2.list === 'function') {
+    const baseUrl = String(env.MEDIA_BASE_URL || 'https://media.uzarticle.online').trim();
+    let cursor = undefined;
+    let guard = 0;
+    do {
+      const listed = await env.MEDIA_R2.list({ limit: 500, cursor });
+      for (const obj of listed.objects || []) {
+        const key = String(obj.key || '');
+        if (!key || key.endsWith('/')) continue;
+        const item = r2KeyToMediaItem(obj, baseUrl);
+        if (!seenUrls.has(item.media_url)) {
+          seenUrls.add(item.media_url);
+          r2Items.push(item);
+        }
+      }
+      cursor = listed.truncated ? listed.cursor : undefined;
+      guard++;
+    } while (cursor && guard < 5);
+  }
+  return [...d1Items, ...r2Items];
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') {
@@ -268,7 +327,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.1.1-d1',
+          version: '1.3.0-d1',
           counts,
         }, 200, 15);
       }
@@ -731,7 +790,7 @@ export default {
           readCollection(env, 'articles'),
           readCollection(env, 'grammar'),
           readCollection(env, 'listening'),
-          readCollection(env, 'media'),
+          listCombinedMedia(env),
           readCollection(env, 'playlists'),
           readCollection(env, 'shop'),
           readCollection(env, 'stats'),
@@ -752,7 +811,30 @@ export default {
 
       if (path === '/v1/grammar') return json({ ok: true, items: await readCollection(env, 'grammar') }, 200, 60);
       if (path === '/v1/listening') return json({ ok: true, items: await readCollection(env, 'listening') }, 200, 60);
-      if (path === '/v1/media') return json({ ok: true, items: await readCollection(env, 'media'), playlists: await readCollection(env, 'playlists') }, 200, 60);
+      if (path === '/v1/media') {
+        const items = await listCombinedMedia(env);
+        return json({ ok: true, items, playlists: await readCollection(env, 'playlists'), r2_bound: Boolean(env.MEDIA_R2) }, 200, 30);
+      }
+
+      if (path === '/v1/r2/list') {
+        if (!env.MEDIA_R2 || typeof env.MEDIA_R2.list !== 'function') {
+          return json({ ok: false, r2_bound: false, error: 'MEDIA_R2 bucket binding not attached yet' }, 200);
+        }
+        const baseUrl = String(env.MEDIA_BASE_URL || 'https://media.uzarticle.online').trim();
+        const listed = await env.MEDIA_R2.list({ limit: 500 });
+        const objects = (listed.objects || []).map((o) => r2KeyToMediaItem(o, baseUrl));
+        return json({ ok: true, r2_bound: true, count: objects.length, items: objects }, 200, 30);
+      }
+
+      // Account Deletion endpoint (Play Store compliant)
+      if (path === '/v1/me' && request.method === 'DELETE') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(session.user.id).run();
+        await env.DB.prepare('DELETE FROM user_actions WHERE user_id = ?').bind(session.user.id).run();
+        await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(session.user.id).run();
+        return json({ ok: true, deleted: true });
+      }
 
       const medMatch = path.match(/^\/v1\/media\/([^/]+)$/);
       if (medMatch) {
