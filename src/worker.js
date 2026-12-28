@@ -268,7 +268,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.1.0-d1',
+          version: '1.1.1-d1',
           counts,
         }, 200, 15);
       }
@@ -419,7 +419,7 @@ export default {
       // ── Auth: Email + @username + Password ──────────────────────────────
       if (path === '/v1/auth/register' && request.method === 'POST') {
         const body = await request.json().catch(() => null);
-        const name = String(body?.name || '').trim().slice(0, 80);
+        const name = String(body?.name || body?.display_name || '').trim().slice(0, 80);
         const email = normalizeEmail(body?.email);
         const password = String(body?.password || '');
         const rawUsername = String(body?.username || '').trim();
@@ -520,7 +520,8 @@ export default {
 
         if (request.method === 'PATCH' || request.method === 'PUT') {
           const body = await request.json().catch(() => null);
-          const name = body?.name !== undefined ? String(body.name).trim().slice(0, 80) : session.user.name;
+          const nameRaw = body?.name !== undefined ? body.name : body?.display_name;
+          const name = nameRaw !== undefined ? String(nameRaw).trim().slice(0, 80) : session.user.name;
           const username = body?.username !== undefined ? normalizeUsername(body.username) : session.user.username;
           const bio = body?.bio !== undefined ? String(body.bio).trim().slice(0, 300) : session.user.bio;
           const phone = body?.phone !== undefined ? String(body.phone).trim().slice(0, 32) : session.user.phone;
