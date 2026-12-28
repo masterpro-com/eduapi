@@ -188,6 +188,70 @@ async function logSync(env, eventType, collection, itemId) {
   ).bind(eventType, collection, itemId, nowIso()).run();
 }
 
+async function generateBotReply(env, roomId, userText) {
+  const clean = String(userText || '').trim();
+  const lower = clean.toLowerCase();
+
+  if (roomId === 'article_bot') {
+    if (lower.startsWith('/start') || lower.startsWith('/help')) {
+      return 'Welcome to Article Bot! Commands:\n• /stats — live platform counts\n• /help — show available commands';
+    }
+    if (lower.startsWith('/stats')) {
+      const c = await getCounts(env);
+      return `Live Article Edu Stats:\n• Articles: ${c.articles}\n• Media: ${c.media}\n• Grammar: ${c.grammar}\n• Listening: ${c.listening}\n• Users: ${c.users}`;
+    }
+    return 'Received! Use /stats for live platform numbers or /help for commands.';
+  }
+
+  if (roomId === 'wallet_bot') {
+    if (lower.startsWith('/start') || lower.startsWith('/help')) {
+      return 'Wallet Bot ready! Use /balance to check your status or visit uzarticle.online for coins & gifts.';
+    }
+    if (lower.startsWith('/balance')) {
+      return 'Your wallet balance syncs from uzarticle.online. Check your web profile for live Coins & Gems.';
+    }
+    return 'Got it! Wallet transactions are securely managed at uzarticle.online.';
+  }
+
+  if (roomId === 'ai_assistant') {
+    const apiKey = String(env.GEMINI_API_KEY || '').trim();
+    if (apiKey) {
+      try {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              system_instruction: { parts: [{ text: 'You are Article AI, a concise, encouraging English and IELTS tutor inside the Article Edu Android app. Reply clearly in 2-5 short sentences.' }] },
+              contents: [{ parts: [{ text: clean }] }],
+            }),
+          }
+        );
+        if (resp.ok) {
+          const data = await resp.json();
+          const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (txt && txt.trim()) return txt.trim().slice(0, 1800);
+        }
+      } catch {
+        // fall through to built-in reply
+      }
+    }
+    if (lower.includes('grammar')) {
+      return 'Quick Grammar Tip: Check subject-verb agreement and tense consistency first. Paste a sentence here and I will help refine it!';
+    }
+    if (lower.includes('writing') || lower.includes('ielts')) {
+      return 'IELTS Writing Tip: Plan 4 clear paragraphs (Intro, Body 1, Body 2, Conclusion) and support each main idea with one concrete example.';
+    }
+    if (lower.includes('word') || lower.includes('vocab')) {
+      return 'Daily B2/C1 Words:\n1. Resilient — able to recover quickly\n2. Pragmatic — practical and realistic\n3. Mitigate — make less severe\n4. Coherent — logical and clear\n5. Versatile — adaptable to many tasks';
+    }
+    return `I received: "${clean.slice(0, 120)}". Ask me about IELTS Writing, Grammar, or Vocabulary anytime!`;
+  }
+
+  return null;
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') {
@@ -204,7 +268,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.0.0-d1',
+          version: '1.1.0-d1',
           counts,
         }, 200, 15);
       }
@@ -624,7 +688,25 @@ export default {
             `INSERT INTO chat_messages (id, room, owner_user_id, sender_id, sender_name, text, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)`
           ).bind(msg.id, roomId, session.user.id, msg.sender_id, msg.sender_name, msg.text, msg.created_at).run();
-          return json({ ok: true, message: msg }, 201);
+
+          let replyMsg = null;
+          const replyText = await generateBotReply(env, roomId, text);
+          if (replyText) {
+            const roomMeta = DEFAULT_ROOMS.find((r) => r.id === roomId);
+            replyMsg = {
+              id: `msg_${randomHex(8)}`,
+              room: roomId,
+              sender_id: `bot_${roomId}`,
+              sender_name: roomMeta?.title || 'Article Assistant',
+              text: replyText,
+              created_at: nowIso(),
+            };
+            await env.DB.prepare(
+              `INSERT INTO chat_messages (id, room, owner_user_id, sender_id, sender_name, text, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`
+            ).bind(replyMsg.id, roomId, session.user.id, replyMsg.sender_id, replyMsg.sender_name, replyMsg.text, replyMsg.created_at).run();
+          }
+          return json({ ok: true, message: msg, reply: replyMsg }, 201);
         }
       }
 
