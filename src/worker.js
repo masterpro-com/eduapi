@@ -117,6 +117,35 @@ async function generateAutoUsername(env) {
   return `article_user${Date.now().toString().slice(-6)}`;
 }
 
+
+async function reclaimUsernameIfTaken(env, desiredUsername, excludeUserId = '') {
+  if (!desiredUsername) return null;
+  const conflict = await env.DB.prepare(
+    'SELECT id, username FROM users WHERE lower(username) = ? AND id <> ? LIMIT 1'
+  ).bind(desiredUsername.toLowerCase(), excludeUserId).first();
+  if (!conflict) return null;
+  const stem = desiredUsername.toLowerCase().slice(0, 20);
+  let nextName = '';
+  for (let n = 1; n <= 999; n++) {
+    const candidate = `${stem}${n}`;
+    const taken = await env.DB.prepare('SELECT id FROM users WHERE lower(username) = ? LIMIT 1').bind(candidate).first();
+    if (!taken) { nextName = candidate; break; }
+  }
+  if (!nextName) nextName = `${stem}${Date.now().toString().slice(-4)}`;
+  const ts = nowIso();
+  await env.DB.prepare('UPDATE users SET username = ?, updated_at = ? WHERE id = ?').bind(nextName, ts, conflict.id).run();
+  await env.DB.prepare(
+    `INSERT INTO chat_messages (id, room, owner_user_id, sender_id, sender_name, text, created_at)
+     VALUES (?, 'official', ?, 'service_article', 'Article', ?, ?)`
+  ).bind(
+    `srv_${randomHex(8)}`,
+    conflict.id,
+    `Your username @${conflict.username} was reassigned by Article administration. Your new username is @${nextName}.`,
+    ts
+  ).run().catch(() => {});
+  return { previous_user_id: conflict.id, old_username: conflict.username, reassigned_to: nextName };
+}
+
 async function getAdminSession(request, env) {
   const tok = String(request.headers.get('X-Admin-Token') || '').trim();
   if (!tok) return null;
@@ -427,14 +456,17 @@ function r2KeyToMediaItem(obj, baseUrl) {
   const type = MEDIA_EXT_TYPE[ext] || 'video';
   const cleanTitle = fileName
     .replace(/\.[^.]+$/, '')
+    .replace(/^\d{10,16}[_\-\s]*/, '')
     .replace(/[_-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+  const sizeLabel = obj.size ? `${(obj.size / (1024 * 1024)).toFixed(1)} MB` : '';
+  const typeLabel = type === 'pdf' ? 'PDF Study Material' : (type === 'video' ? 'Video Lesson' : (type === 'audio' ? 'Audio Lesson' : 'Media'));
   const url = `${baseUrl.replace(/\/+$/, '')}/${key.replace(/^\/+/, '')}`;
   return {
     id: `r2_${key}`,
-    title: cleanTitle || key,
-    description: `R2 ${type.toUpperCase()} • ${Math.max(1, Math.round((obj.size || 0) / 1024))} KB`,
+    title: cleanTitle || 'Study Material',
+    description: [typeLabel, sizeLabel].filter(Boolean).join(' · '),
     media_url: url,
     media_type: type,
     level: 'All Levels',
@@ -522,7 +554,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.5.0-d1',
+          version: '1.5.1-d1',
           counts,
         }, 200, 15);
       }
@@ -822,6 +854,8 @@ export default {
         const salt = randomHex(16);
         const passHash = await hashPassword(password, salt);
         const ts = nowIso();
+        // If another user already holds this username, automatically bump them to @<name>1, @<name>2, ...
+        const reclaimed = rawUsername ? await reclaimUsernameIfTaken(env, username, '') : null;
         // Admin-created accounts automatically receive verified=1 & is_premium=1, and bypass RESERVED_USERNAMES
         try {
           await env.DB.prepare(
@@ -840,21 +874,30 @@ export default {
         if (!adm) return json({ ok: false, error: 'Temporary admin session expired or invalid' }, 401);
         const targetId = decodeURIComponent(admUserMatch[1]);
         const body = await request.json().catch(() => null);
-        const row = await env.DB.prepare('SELECT id, verified, role FROM users WHERE id = ?').bind(targetId).first();
+        const row = await env.DB.prepare('SELECT id, username, verified, role FROM users WHERE id = ?').bind(targetId).first();
         if (!row) return json({ ok: false, error: 'User not found' }, 404);
         const verified = body?.verified !== undefined ? (body.verified ? 1 : 0) : row.verified;
         const isPremium = body?.is_premium !== undefined ? (body.is_premium ? 1 : 0) : 0;
         const role = body?.role ? String(body.role).slice(0, 20) : row.role;
+        let nextUsername = row.username || '';
+        let reclaimed = null;
+        if (body?.username !== undefined) {
+          const desired = normalizeUsername(body.username);
+          if (desired && isValidUsername(desired)) {
+            reclaimed = await reclaimUsernameIfTaken(env, desired, targetId);
+            nextUsername = desired;
+          }
+        }
         try {
           await env.DB.prepare(
-            'UPDATE users SET verified = ?, is_premium = ?, role = ?, updated_at = ? WHERE id = ?'
-          ).bind(verified, isPremium, role, nowIso(), targetId).run();
+            'UPDATE users SET username = ?, verified = ?, is_premium = ?, role = ?, updated_at = ? WHERE id = ?'
+          ).bind(nextUsername, verified, isPremium, role, nowIso(), targetId).run();
         } catch {
           await env.DB.prepare(
-            'UPDATE users SET verified = ?, role = ?, updated_at = ? WHERE id = ?'
-          ).bind(verified, role, nowIso(), targetId).run();
+            'UPDATE users SET username = ?, verified = ?, role = ?, updated_at = ? WHERE id = ?'
+          ).bind(nextUsername, verified, role, nowIso(), targetId).run();
         }
-        return json({ ok: true, id: targetId, verified: Boolean(verified), is_premium: Boolean(isPremium), role });
+        return json({ ok: true, id: targetId, username: nextUsername, verified: Boolean(verified), is_premium: Boolean(isPremium), role, reclaimed });
       }
 
       if (path === '/v1/admin/content' && request.method === 'POST') {
