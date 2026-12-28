@@ -25,7 +25,7 @@ const COLLECTIONS = new Set([
 ]);
 
 const DEFAULT_ROOMS = [
-  { id: 'official', title: 'Article Official', subtitle: 'Channel & announcements', type: 'channel' },
+  { id: 'official', title: 'Article', subtitle: 'Service notifications & security', type: 'channel' },
   { id: 'support', title: 'Support', subtitle: 'help@uzarticle.online', type: 'support' },
   { id: 'ai_assistant', title: 'UzFPS AI', subtitle: 'English & IELTS tutor', type: 'ai' },
   { id: 'article_bot', title: 'Article Bot', subtitle: 'Notifications & commands', type: 'bot' },
@@ -311,6 +311,40 @@ async function listCombinedMedia(env) {
   return [...d1Items, ...r2Items];
 }
 
+async function createSessionWithAlert(env, request, userId, body, isNewAccount = false) {
+  const token = `edu_${randomHex(24)}`;
+  const ts = nowIso();
+  const deviceName = String(body?.device_name || '').trim().slice(0, 80) || 'Web / Unknown device';
+  const osVersion = String(body?.os_version || '').trim().slice(0, 40) || '';
+  const country = String(request.cf?.country || '').trim();
+  const city = String(request.cf?.city || '').trim();
+  const loc = [city, country].filter(Boolean).join(', ') || 'Unknown location';
+
+  // Ensure optional device columns exist gracefully (try extended insert, fall back to base schema)
+  try {
+    await env.DB.prepare(
+      'INSERT INTO sessions (token, user_id, device_name, os_version, location, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).bind(token, userId, deviceName, osVersion, loc, ts).run();
+  } catch {
+    await env.DB.prepare(
+      'INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)'
+    ).bind(token, userId, ts).run();
+  }
+
+  // Push Telegram-style Service Notification into 'official' room
+  const devLabel = osVersion ? `${deviceName} (${osVersion})` : deviceName;
+  const noteText = isNewAccount
+    ? `Welcome to Article Edu! Your account was created from ${devLabel} · ${loc}.`
+    : `New login detected.\nDevice: ${devLabel}\nLocation: ${loc}\nTime: ${ts.slice(0, 16).replace('T', ' ')} UTC\n\nIf this wasn't you, open myaccount.uzarticle.online to terminate this session.`;
+
+  await env.DB.prepare(
+    `INSERT INTO chat_messages (id, room, owner_user_id, sender_id, sender_name, text, created_at)
+     VALUES (?, 'official', ?, 'service_article', 'Article', ?, ?)`
+  ).bind(`srv_${randomHex(8)}`, userId, noteText, ts).run();
+
+  return token;
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') {
@@ -327,7 +361,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.3.0-d1',
+          version: '1.4.0-d1',
           counts,
         }, 200, 15);
       }
@@ -515,10 +549,7 @@ export default {
            VALUES (?, ?, ?, ?, '', ?, '', 0, 'user', ?, ?, ?, ?)`
         ).bind(id, name, username, email, avatarUrl, salt, passHash, ts, ts).run();
 
-        const token = `edu_${randomHex(24)}`;
-        await env.DB.prepare(
-          'INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)'
-        ).bind(token, id, ts).run();
+        const token = await createSessionWithAlert(env, request, id, body, true);
 
         return json({
           ok: true,
@@ -552,10 +583,7 @@ export default {
           return json({ ok: false, error: 'Invalid email or password' }, 401);
         }
 
-        const token = `edu_${randomHex(24)}`;
-        await env.DB.prepare(
-          'INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)'
-        ).bind(token, row.id, nowIso()).run();
+        const token = await createSessionWithAlert(env, request, row.id, body, false);
 
         return json({ ok: true, token, user: selfUser(row) });
       }
@@ -566,6 +594,81 @@ export default {
           await env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run();
         }
         return json({ ok: true });
+      }
+
+      // ── Active Devices / Sessions ──────────────────────────────────────
+      if (path === '/v1/sessions' && request.method === 'GET') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        let items = [];
+        try {
+          const { results } = await env.DB.prepare(
+            'SELECT token, device_name, os_version, location, created_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 30'
+          ).bind(session.user.id).all();
+          items = (results || []).map((r) => ({
+            id: r.token.slice(0, 12),
+            device_name: r.device_name || 'Unknown device',
+            os_version: r.os_version || '',
+            location: r.location || 'Unknown location',
+            created_at: r.created_at,
+            is_current: r.token === session.token,
+          }));
+        } catch {
+          const { results } = await env.DB.prepare(
+            'SELECT token, created_at FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 30'
+          ).bind(session.user.id).all();
+          items = (results || []).map((r) => ({
+            id: r.token.slice(0, 12),
+            device_name: 'Active Session',
+            os_version: '',
+            location: 'Cloudflare Edge',
+            created_at: r.created_at,
+            is_current: r.token === session.token,
+          }));
+        }
+        return json({ ok: true, sessions: items });
+      }
+
+      const sessDelMatch = path.match(/^\/v1\/sessions\/([a-z0-9_]+)$/i);
+      if (sessDelMatch && request.method === 'DELETE') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const prefix = sessDelMatch[1];
+        await env.DB.prepare(
+          'DELETE FROM sessions WHERE user_id = ? AND substr(token, 1, 12) = ?'
+        ).bind(session.user.id, prefix).run();
+        return json({ ok: true, terminated: prefix });
+      }
+
+      if (path === '/v1/auth/change-password' && request.method === 'POST') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const body = await request.json().catch(() => null);
+        const currentPw = String(body?.current_password || '');
+        const newPw = String(body?.new_password || '');
+        if (newPw.length < 6) return json({ ok: false, error: 'New password must be at least 6 characters' }, 400);
+        const uRow = await env.DB.prepare('SELECT salt, pass_hash FROM users WHERE id = ?').bind(session.user.id).first();
+        if (!uRow || !uRow.salt || !uRow.pass_hash) return json({ ok: false, error: 'Account password not set' }, 400);
+        const computed = await hashPassword(currentPw, uRow.salt);
+        if (!timingSafeEqual(computed, uRow.pass_hash)) return json({ ok: false, error: 'Current password is incorrect' }, 401);
+        const newSalt = randomHex(16);
+        const newHash = await hashPassword(newPw, newSalt);
+        await env.DB.prepare('UPDATE users SET salt = ?, pass_hash = ?, updated_at = ? WHERE id = ?').bind(newSalt, newHash, nowIso(), session.user.id).run();
+        return json({ ok: true, updated: true });
+      }
+
+      if (path === '/v1/me/export' && request.method === 'GET') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const { results: actions } = await env.DB.prepare('SELECT action_type, target_type, target_id, created_at FROM user_actions WHERE user_id = ?').bind(session.user.id).all();
+        const { results: chats } = await env.DB.prepare('SELECT room, sender_name, text, created_at FROM chat_messages WHERE owner_user_id = ? ORDER BY created_at DESC LIMIT 200').bind(session.user.id).all();
+        return json({
+          ok: true,
+          exported_at: nowIso(),
+          user: selfUser(session.user),
+          actions: actions || [],
+          recent_messages: chats || [],
+        });
       }
 
       // ── Authenticated Profile (/v1/me) ──────────────────────────────────
