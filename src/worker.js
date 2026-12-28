@@ -567,7 +567,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.6.0-d1',
+          version: '1.7.0-d1',
           counts,
         }, 200, 15);
       }
@@ -713,6 +713,84 @@ export default {
         }
 
         return json({ ok: false, error: 'Unknown sync endpoint' }, 404);
+      }
+
+      // ── Google OAuth 2.0 (Server-side code exchange in eduapi Worker) ───
+      if (path === '/v1/auth/google/start' && request.method === 'GET') {
+        const clientId = String(env.GOOGLE_CLIENT_ID || '').trim();
+        if (!clientId) return json({ ok: false, error: 'GOOGLE_CLIENT_ID is not configured' }, 500);
+        const returnTo = url.searchParams.get('return_to') === 'app' ? 'app' : 'myaccount';
+        const redirectUri = 'https://eduapi.uzarticle.online/v1/auth/google/callback';
+        const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+        authUrl.searchParams.set('client_id', clientId);
+        authUrl.searchParams.set('redirect_uri', redirectUri);
+        authUrl.searchParams.set('response_type', 'code');
+        authUrl.searchParams.set('scope', 'openid email profile');
+        authUrl.searchParams.set('access_type', 'online');
+        authUrl.searchParams.set('prompt', 'select_account');
+        authUrl.searchParams.set('state', returnTo);
+        return Response.redirect(authUrl.toString(), 302);
+      }
+
+      if (path === '/v1/auth/google/callback' && request.method === 'GET') {
+        const gCode = url.searchParams.get('code') || '';
+        const state = url.searchParams.get('state') === 'app' ? 'app' : 'myaccount';
+        const clientId = String(env.GOOGLE_CLIENT_ID || '').trim();
+        const clientSecret = String(env.GOOGLE_CLIENT_SECRET || '').trim();
+        if (!gCode || !clientId || !clientSecret) {
+          return Response.redirect('https://myaccount.uzarticle.online/?auth_error=missing_config', 302);
+        }
+        const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            code: gCode,
+            client_id: clientId,
+            client_secret: clientSecret,
+            redirect_uri: 'https://eduapi.uzarticle.online/v1/auth/google/callback',
+            grant_type: 'authorization_code',
+          }),
+        });
+        const tokData = await tokenResp.json().catch(() => ({}));
+        if (!tokenResp.ok || !tokData.access_token) {
+          return Response.redirect('https://myaccount.uzarticle.online/?auth_error=token_exchange', 302);
+        }
+        const uiResp = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+          headers: { Authorization: `Bearer ${tokData.access_token}` },
+        });
+        const profile = await uiResp.json().catch(() => ({}));
+        const email = normalizeEmail(profile.email);
+        if (!uiResp.ok || !email || !email.includes('@')) {
+          return Response.redirect('https://myaccount.uzarticle.online/?auth_error=no_email', 302);
+        }
+
+        let userRow = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ? LIMIT 1').bind(email).first();
+        let isNew = false;
+        const ts = nowIso();
+        if (!userRow) {
+          isNew = true;
+          const id = `usr_${randomHex(8)}`;
+          const name = String(profile.name || email.split('@')[0]).trim().slice(0, 80);
+          const username = await generateAutoUsername(env);
+          const avatarUrl = sanitizeAvatarUrl(profile.picture || '');
+          await env.DB.prepare(
+            `INSERT INTO users (id, name, username, email, phone, avatar_url, bio, verified, role, salt, pass_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, '', ?, '', 0, 'user', '', '', ?, ?)`
+          ).bind(id, name, username, email, avatarUrl, ts, ts).run();
+          userRow = { id, name, username, email };
+        }
+
+        const sessionToken = await createSessionWithAlert(
+          env,
+          request,
+          userRow.id,
+          { device_name: state === 'app' ? 'Article Edu App (Google)' : 'Web Browser (Google)', os_version: 'OAuth 2.0' },
+          isNew
+        );
+        if (state === 'app') {
+          return Response.redirect(`articleedu://auth?token=${encodeURIComponent(sessionToken)}`, 302);
+        }
+        return Response.redirect(`https://myaccount.uzarticle.online/#token=${encodeURIComponent(sessionToken)}`, 302);
       }
 
       // ── Auth: Email + @username + Password ──────────────────────────────
