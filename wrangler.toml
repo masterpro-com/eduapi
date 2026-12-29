@@ -17,5 +17,3 @@ bucket_name = "article"
 
 [vars]
 MEDIA_BASE_URL = "https://media.uzarticle.online"
-
-GOOGLE_CLIENT_ID = "373894890673-f0tn03917dn8p2684t8lppgtrmktot8d.apps.googleusercontent.com"

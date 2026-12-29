@@ -567,7 +567,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '1.7.2-d1',
+          version: '2.0.0-d1',
           counts,
         }, 200, 15);
       }
@@ -713,88 +713,6 @@ export default {
         }
 
         return json({ ok: false, error: 'Unknown sync endpoint' }, 404);
-      }
-
-      // ── Google OAuth 2.0 (Server-side code exchange in eduapi Worker) ───
-      if (path === '/v1/auth/google/start' && request.method === 'GET') {
-        const clientId = String(env.GOOGLE_CLIENT_ID || '').trim();
-        if (!clientId) return json({ ok: false, error: 'GOOGLE_CLIENT_ID is not configured' }, 500);
-        const returnTo = url.searchParams.get('return_to') === 'app' ? 'app' : 'myaccount';
-        const redirectUri = 'https://eduapi.uzarticle.online/v1/auth/google/callback';
-        const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-        authUrl.searchParams.set('client_id', clientId);
-        authUrl.searchParams.set('redirect_uri', redirectUri);
-        authUrl.searchParams.set('response_type', 'code');
-        authUrl.searchParams.set('scope', 'openid email profile');
-        authUrl.searchParams.set('access_type', 'online');
-        authUrl.searchParams.set('prompt', 'select_account');
-        authUrl.searchParams.set('state', returnTo);
-        return Response.redirect(authUrl.toString(), 302);
-      }
-
-      if (path === '/v1/auth/google/callback' && request.method === 'GET') {
-        const gCode = url.searchParams.get('code') || '';
-        const state = url.searchParams.get('state') === 'app' ? 'app' : 'myaccount';
-        const clientId = String(env.GOOGLE_CLIENT_ID || '').trim();
-        const clientSecret = String(env.GOOGLE_CLIENT_SECRET || '').trim();
-        if (!gCode || !clientId || !clientSecret) {
-          return Response.redirect('https://myaccount.uzarticle.online/?auth_error=missing_config', 302);
-        }
-        const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            code: gCode,
-            client_id: clientId,
-            client_secret: clientSecret,
-            redirect_uri: 'https://eduapi.uzarticle.online/v1/auth/google/callback',
-            grant_type: 'authorization_code',
-          }),
-        });
-        const tokData = await tokenResp.json().catch(() => ({}));
-        if (!tokenResp.ok || !tokData.access_token) {
-          return Response.redirect('https://myaccount.uzarticle.online/?auth_error=token_exchange', 302);
-        }
-        const uiResp = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
-          headers: { Authorization: `Bearer ${tokData.access_token}` },
-        });
-        const profile = await uiResp.json().catch(() => ({}));
-        const email = normalizeEmail(profile.email);
-        if (!uiResp.ok || !email || !email.includes('@')) {
-          return Response.redirect('https://myaccount.uzarticle.online/?auth_error=no_email', 302);
-        }
-
-        let userRow = await env.DB.prepare('SELECT * FROM users WHERE lower(email) = ? LIMIT 1').bind(email).first();
-        let isNew = false;
-        const ts = nowIso();
-        if (!userRow) {
-          isNew = true;
-          const id = `usr_${randomHex(8)}`;
-          const name = String(profile.name || email.split('@')[0]).trim().slice(0, 80);
-          const username = await generateAutoUsername(env);
-          const avatarUrl = sanitizeAvatarUrl(profile.picture || '');
-          await env.DB.prepare(
-            `INSERT INTO users (id, name, username, email, phone, avatar_url, bio, verified, role, salt, pass_hash, created_at, updated_at)
-             VALUES (?, ?, ?, ?, '', ?, '', 0, 'user', '', '', ?, ?)`
-          ).bind(id, name, username, email, avatarUrl, ts, ts).run();
-          userRow = { id, name, username, email };
-        }
-
-        const sessionToken = await createSessionWithAlert(
-          env,
-          request,
-          userRow.id,
-          { device_name: state === 'app' ? 'Article Edu App (Google)' : 'Web Browser (Google)', os_version: 'OAuth 2.0' },
-          isNew
-        );
-        if (state === 'app') {
-          const tok = encodeURIComponent(sessionToken);
-          const intentUrl = `intent://auth?token=${tok}#Intent;scheme=articleedu;package=online.uzarticle.edu;end`;
-          const schemeUrl = `articleedu://auth?token=${tok}`;
-          const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Article Edu</title></head><body style="margin:0;background:#0b1120;color:#f8fafc;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh"><p>Opening Article Edu...</p><script>window.location.replace(${JSON.stringify(intentUrl)});setTimeout(function(){window.location.replace(${JSON.stringify(schemeUrl)});},400);</script></body></html>`;
-          return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
-        }
-        return Response.redirect(`https://myaccount.uzarticle.online/#token=${encodeURIComponent(sessionToken)}`, 302);
       }
 
       // ── Auth: Email + @username + Password ──────────────────────────────
@@ -1356,6 +1274,58 @@ export default {
         }
       }
 
+      // ── Global Search (Users, Messages, Articles, Media) ────────────────
+      if (path === '/v1/search' && request.method === 'GET') {
+        const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
+        if (q.length < 2) return json({ ok: true, query: q, users: [], messages: [], articles: [], media: [] });
+        const like = `%${q}%`;
+
+        // 1. Public users matching name or @username
+        const unameQ = q.replace(/^@+/, '');
+        const { results: uRows } = await env.DB.prepare(
+          `SELECT id, name, username, avatar_url, bio, verified, created_at
+           FROM users
+           WHERE lower(name) LIKE ? OR lower(username) LIKE ?
+           LIMIT 10`
+        ).bind(like, `%${unameQ}%`).all();
+
+        // 2. Private chat messages (strictly scoped to signed-in user)
+        let messages = [];
+        const session = await getSessionUser(request, env);
+        if (session) {
+          const { results: mRows } = await env.DB.prepare(
+            `SELECT id, room, sender_name, text, created_at
+             FROM chat_messages
+             WHERE owner_user_id = ? AND lower(text) LIKE ?
+             ORDER BY created_at DESC
+             LIMIT 15`
+          ).bind(session.user.id, like).all();
+          messages = mRows || [];
+        }
+
+        // 3. Articles & Media
+        const allArticles = await readCollection(env, 'articles', 200);
+        const articles = allArticles.filter((a) =>
+          String(a.title || '').toLowerCase().includes(q) ||
+          String(a.excerpt || a.summary || '').toLowerCase().includes(q)
+        ).slice(0, 10);
+
+        const allMedia = await listCombinedMedia(env);
+        const media = allMedia.filter((m) =>
+          String(m.title || '').toLowerCase().includes(q) ||
+          String(m.description || '').toLowerCase().includes(q)
+        ).slice(0, 10);
+
+        return json({
+          ok: true,
+          query: q,
+          users: (uRows || []).map(publicUser),
+          messages,
+          articles,
+          media,
+        });
+      }
+
       // ── Public Content Endpoints ────────────────────────────────────────
       if (path === '/v1/meta') {
         return json({ ok: true, counts: await getCounts(env) }, 200, 30);
@@ -1363,11 +1333,54 @@ export default {
 
       if (path === '/v1/app-config') {
         const row = await env.DB.prepare("SELECT value_json FROM app_config WHERE key = 'default'").first();
-        const cfg = row ? JSON.parse(row.value_json) : {
-          update: { latest_version_code: 14, latest_version_name: '1.1.0', force: false, notes: '', apk_url: 'https://uzarticle.online' },
-          links: { telegram: 'https://t.me/UzArticleOnline', support: 'help@uzarticle.online' },
+        const parsed = row ? JSON.parse(row.value_json) : {};
+        const cfg = {
+          update: {
+            latest_version_code: Number(parsed?.update?.latest_version_code || 32),
+            latest_version_name: String(parsed?.update?.latest_version_name || '3.0.0'),
+            force: Boolean(parsed?.update?.force),
+            notes: String(parsed?.update?.notes || ''),
+            apk_url: String(parsed?.update?.apk_url || 'https://uzarticle.online'),
+            sha256: String(parsed?.update?.sha256 || '').trim().toLowerCase(),
+          },
+          flags: {
+            game_enabled: parsed?.flags?.game_enabled !== false,
+            pdf_enabled: parsed?.flags?.pdf_enabled !== false,
+            media_enabled: parsed?.flags?.media_enabled !== false,
+            wallet_enabled: parsed?.flags?.wallet_enabled !== false,
+            chat_enabled: parsed?.flags?.chat_enabled !== false,
+            maintenance_mode: Boolean(parsed?.flags?.maintenance_mode),
+          },
+          announcement: {
+            enabled: Boolean(parsed?.announcement?.enabled),
+            title: String(parsed?.announcement?.title || ''),
+            body: String(parsed?.announcement?.body || ''),
+          },
+          links: {
+            telegram: String(parsed?.links?.telegram || 'https://t.me/UzArticleOnline'),
+            support: String(parsed?.links?.support || 'help@uzarticle.online'),
+          },
         };
         return json({ ok: true, config: cfg }, 200, 60);
+      }
+
+      if (path === '/v1/admin/config' && request.method === 'POST') {
+        const adminSess = await requireAdminSession(request, env);
+        if (!adminSess) return json({ ok: false, error: 'Admin session expired or unauthorized' }, 401);
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== 'object') return json({ ok: false, error: 'Invalid JSON' }, 400);
+        const existingRow = await env.DB.prepare("SELECT value_json FROM app_config WHERE key = 'default'").first();
+        const prev = existingRow ? JSON.parse(existingRow.value_json) : {};
+        const merged = {
+          update: { ...(prev.update || {}), ...(body.update || {}) },
+          flags: { ...(prev.flags || {}), ...(body.flags || {}) },
+          announcement: { ...(prev.announcement || {}), ...(body.announcement || {}) },
+          links: { ...(prev.links || {}), ...(body.links || {}) },
+        };
+        await env.DB.prepare(
+          "INSERT INTO app_config (key, value_json, updated_at) VALUES ('default', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at"
+        ).bind(JSON.stringify(merged), nowIso()).run();
+        return json({ ok: true, config: merged });
       }
 
       if (path === '/v1/snapshot') {
