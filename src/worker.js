@@ -552,7 +552,7 @@ async function createSessionWithAlert(env, request, userId, body, isNewAccount =
 }
 
 
-// ── Dynamic AI Key Pool & Hidden Admin Control Panel ──────────────────────
+// ── Dynamic AI Key Pool & Full Hidden Admin Control Center ────────────────
 const AI_PROVIDERS = {
   groq: {
     chatUrl: 'https://api.groq.com/openai/v1/chat/completions',
@@ -590,9 +590,64 @@ const AI_PROVIDERS = {
     defaultModel: 'gemini-2.5-flash',
     type: 'gemini',
   },
+  custom: {
+    chatUrl: '',
+    modelsUrl: '',
+    defaultModel: '',
+    type: 'openai',
+  },
 };
 
-function discoverAiKeys(env) {
+const DEFAULT_SYSTEM_PROMPT = 'You summarize English learning articles concisely in clear bullet points (3-5 short bullets plus 2-3 key vocabulary words). Do not mention models, providers, or APIs.';
+
+function bufToB64(buf) {
+  let s = '';
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+
+function b64ToBuf(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function deriveAesKey(env) {
+  const seed = String(env.SYNC_SECRET || env.ADMIN_ENC_SECRET || '').trim();
+  if (!seed) return null;
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('ai-key-v1:' + seed));
+  return crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function encryptSecret(env, plain) {
+  const key = await deriveAesKey(env);
+  if (!key) throw new Error('SYNC_SECRET must be set in Cloudflare to store panel keys safely.');
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(plain));
+  return `v1:${bufToB64(iv)}:${bufToB64(ct)}`;
+}
+
+async function decryptSecret(env, enc) {
+  if (!enc || !String(enc).startsWith('v1:')) return '';
+  const key = await deriveAesKey(env);
+  if (!key) return '';
+  const parts = String(enc).split(':');
+  if (parts.length !== 3) return '';
+  const iv = b64ToBuf(parts[1]);
+  const ct = b64ToBuf(parts[2]);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+  return new TextDecoder().decode(pt);
+}
+
+function maskKey(val) {
+  const s = String(val || '').trim();
+  if (s.length <= 6) return '••••••';
+  return '••••' + s.slice(-4);
+}
+
+function discoverEnvAiKeys(env) {
   const keys = [];
   for (const name of Object.keys(env || {})) {
     const lower = name.toLowerCase();
@@ -602,8 +657,8 @@ function discoverAiKeys(env) {
     if (!val) continue;
     const parts = lower.split('_');
     const provider = parts[1] || '';
-    if (!AI_PROVIDERS[provider]) continue;
-    keys.push({ name, provider, value: val });
+    if (!AI_PROVIDERS[provider] || provider === 'custom') continue;
+    keys.push({ name, provider, source: 'env', masked: maskKey(val), base_url: '', value: val });
   }
   return keys.sort((a, b) => a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name));
 }
@@ -614,6 +669,18 @@ async function ensureAiTables(env) {
       key TEXT PRIMARY KEY,
       value_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    )`
+  ).run();
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS ai_keys (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      base_url TEXT DEFAULT '',
+      masked TEXT DEFAULT '',
+      enc_value TEXT NOT NULL,
+      enabled INTEGER DEFAULT 1,
+      created_at TEXT NOT NULL
     )`
   ).run();
   await env.DB.prepare(
@@ -630,16 +697,46 @@ async function ensureAiTables(env) {
   ).run();
 }
 
+async function loadAllAiKeys(env, includeValues = true) {
+  await ensureAiTables(env);
+  const envKeys = discoverEnvAiKeys(env);
+  const { results } = await env.DB.prepare(
+    'SELECT id, name, provider, base_url, masked, enc_value, enabled, created_at FROM ai_keys ORDER BY created_at DESC'
+  ).all().catch(() => ({ results: [] }));
+  const dbKeys = [];
+  for (const r of (results || [])) {
+    let val = '';
+    if (includeValues) {
+      val = await decryptSecret(env, r.enc_value).catch(() => '');
+    }
+    dbKeys.push({
+      id: r.id,
+      name: r.name,
+      provider: r.provider,
+      source: 'panel',
+      base_url: String(r.base_url || ''),
+      masked: String(r.masked || '••••'),
+      enabled: Number(r.enabled) !== 0,
+      value: val,
+    });
+  }
+  return [...dbKeys, ...envKeys];
+}
+
 async function loadAiSettings(env) {
   await ensureAiTables(env);
   const row = await env.DB.prepare("SELECT value_json FROM ai_settings WHERE key = 'default' LIMIT 1").first();
   const parsed = row ? JSON.parse(row.value_json) : {};
   return {
     summary_enabled: parsed.summary_enabled !== false,
-    daily_limit: Math.max(1, Math.min(200, Number(parsed.daily_limit || 20))),
+    daily_limit: Math.max(1, Math.min(500, Number(parsed.daily_limit || 20))),
+    temperature: Math.max(0, Math.min(1.5, Number(parsed.temperature ?? 0.3))),
+    max_tokens: Math.max(64, Math.min(2048, Number(parsed.max_tokens || 320))),
+    timeout_sec: Math.max(5, Math.min(60, Number(parsed.timeout_sec || 25))),
+    system_prompt: String(parsed.system_prompt || DEFAULT_SYSTEM_PROMPT),
     models: parsed.models && typeof parsed.models === 'object' ? parsed.models : {},
     disabled_keys: Array.isArray(parsed.disabled_keys) ? parsed.disabled_keys.map(String) : [],
-    priority: Array.isArray(parsed.priority) && parsed.priority.length ? parsed.priority.map(String) : ['groq', 'gemini', 'openai', 'openrouter', 'together', 'deepseek'],
+    priority: Array.isArray(parsed.priority) && parsed.priority.length ? parsed.priority.map(String) : ['groq', 'gemini', 'openai', 'openrouter', 'together', 'deepseek', 'custom'],
     last_status: String(parsed.last_status || ''),
     last_error: String(parsed.last_error || ''),
     last_used_at: String(parsed.last_used_at || ''),
@@ -665,120 +762,243 @@ function resolveModelForProvider(provider, cfg, env) {
   return AI_PROVIDERS[provider]?.defaultModel || '';
 }
 
-async function callAiProvider(keyEntry, model, promptText) {
-  const meta = AI_PROVIDERS[keyEntry.provider];
-  if (!meta) throw new Error('Unsupported provider');
-  if (meta.type === 'gemini') {
-    const url = `${meta.chatUrl.replace('{model}', encodeURIComponent(model))}?key=${encodeURIComponent(keyEntry.value)}`;
-    const r = await fetch(url, {
+function getProviderUrls(keyEntry) {
+  const meta = AI_PROVIDERS[keyEntry.provider] || AI_PROVIDERS.custom;
+  if (keyEntry.provider === 'custom' && keyEntry.base_url) {
+    const b = keyEntry.base_url.replace(/\/+$/, '');
+    return {
+      chatUrl: b.endsWith('/chat/completions') ? b : `${b}/chat/completions`,
+      modelsUrl: b.endsWith('/chat/completions') ? b.replace(/\/chat\/completions$/, '/models') : `${b}/models`,
+      type: 'openai',
+    };
+  }
+  return meta;
+}
+
+async function callAiProvider(keyEntry, model, promptText, cfg = null) {
+  const meta = getProviderUrls(keyEntry);
+  if (!meta.chatUrl) throw new Error('Missing API endpoint URL');
+  const temp = Number(cfg?.temperature ?? 0.3);
+  const maxTok = Number(cfg?.max_tokens || 320);
+  const sysPrompt = String(cfg?.system_prompt || DEFAULT_SYSTEM_PROMPT);
+  const timeoutMs = Math.max(5, Math.min(60, Number(cfg?.timeout_sec || 25))) * 1000;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    if (meta.type === 'gemini') {
+      const url = `${meta.chatUrl.replace('{model}', encodeURIComponent(model))}?key=${encodeURIComponent(keyEntry.value)}`;
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ac.signal,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: `${sysPrompt}\n\n${promptText}` }] }],
+          generationConfig: { temperature: temp, maxOutputTokens: maxTok },
+        }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(`HTTP ${r.status}: ${data?.error?.message || 'request failed'}`);
+      const out = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      if (!String(out).trim()) throw new Error('Empty response');
+      return String(out).trim();
+    }
+    const r = await fetch(meta.chatUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${keyEntry.value}`,
+      },
+      signal: ac.signal,
       body: JSON.stringify({
-        contents: [{ parts: [{ text: promptText }] }],
-        generationConfig: { temperature: 0.3, maxOutputTokens: 320 },
+        model,
+        messages: [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: promptText },
+        ],
+        temperature: temp,
+        max_tokens: maxTok,
       }),
     });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(`HTTP ${r.status}: ${data?.error?.message || 'request failed'}`);
-    const out = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const out = data?.choices?.[0]?.message?.content || '';
     if (!String(out).trim()) throw new Error('Empty response');
     return String(out).trim();
+  } finally {
+    clearTimeout(timer);
   }
-  const r = await fetch(meta.chatUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${keyEntry.value}`,
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: 'system', content: 'You summarize English learning articles concisely in clear bullet points (3-5 short bullets plus 2-3 key vocabulary words). Do not mention models or APIs.' },
-        { role: 'user', content: promptText },
-      ],
-      temperature: 0.3,
-      max_tokens: 320,
-    }),
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(`HTTP ${r.status}: ${data?.error?.message || 'request failed'}`);
-  const out = data?.choices?.[0]?.message?.content || '';
-  if (!String(out).trim()) throw new Error('Empty response');
-  return String(out).trim();
 }
 
-function buildHiddenAiAdminHtml(panelPath) {
+function buildHiddenAiAdminHtml() {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <meta name="robots" content="noindex,nofollow"/>
-<title>Control Panel</title>
+<title>AI Control Center</title>
 <style>
-  :root{--bg:#0b1120;--card:#111827;--border:#1f2937;--fg:#f3f4f6;--muted:#9ca3af;--acc:#3b82f6;--ok:#10b981;--err:#ef4444;}
+  :root{--bg:#0b1120;--card:#111827;--card2:#0f172a;--border:#1f2937;--fg:#f3f4f6;--muted:#9ca3af;--acc:#3b82f6;--ok:#10b981;--err:#ef4444;}
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
-  body{margin:0;background:var(--bg);color:var(--fg);padding:16px}
-  .wrap{max-width:680px;margin:0 auto}
-  .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:18px;margin-bottom:14px}
-  h1{font-size:19px;margin:0 0 6px} h2{font-size:15px;margin:0 0 10px}
-  p,.muted{color:var(--muted);font-size:13px;margin:0}
-  input,select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#0f172a;color:var(--fg);font-size:14px;margin-top:6px}
-  button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:10px 14px;font-weight:600;cursor:pointer;font-size:13px}
-  button.sec{background:#1f2937;color:var(--fg)} button.danger{background:var(--err)}
+  body{margin:0;background:var(--bg);color:var(--fg);padding:14px}
+  .wrap{max-width:740px;margin:0 auto;padding-bottom:36px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px;margin-bottom:12px}
+  h1{font-size:19px;margin:0 0 4px} h2{font-size:15px;margin:0 0 10px}
+  p,.muted{color:var(--muted);font-size:12.5px;margin:0}
+  input,select,textarea{width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--fg);font-size:13.5px;margin-top:5px}
+  textarea{min-height:84px;resize:vertical}
+  button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:9px 13px;font-weight:600;cursor:pointer;font-size:12.5px}
+  button.sec{background:#1f2937;color:var(--fg)} button.danger{background:var(--err)} button.sm{padding:6px 10px;font-size:12px}
   button:disabled{opacity:.5;cursor:not-allowed}
   .row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
-  .key-item{border:1px solid var(--border);border-radius:12px;padding:10px 12px;margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-  .badge{font-size:11px;padding:2px 8px;border-radius:99px;background:#1e3a8a;color:#bfdbfe;text-transform:uppercase}
-  .msg{font-size:13px;margin-top:8px} .ok{color:var(--ok)} .bad{color:var(--err)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  @media(max-width:520px){.grid2{grid-template-columns:1fr}}
+  .grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+  @media(max-width:520px){.grid3{grid-template-columns:1fr}}
+  .key-item{border:1px solid var(--border);background:var(--card2);border-radius:12px;padding:10px 12px;margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+  .badge{font-size:10.5px;padding:2px 7px;border-radius:99px;background:#1e3a8a;color:#bfdbfe;text-transform:uppercase;font-weight:700}
+  .badge.env{background:#064e3b;color:#a7f3d0}
+  .prio-item{display:flex;align-items:center;justify-content:space-between;background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:7px 10px;margin-top:6px}
+  .msg{font-size:12.5px;margin-top:8px} .ok{color:var(--ok)} .bad{color:var(--err)}
   .hidden{display:none}
+  .stat-strip{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
+  .stat{background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:10px}
+  .stat b{display:block;font-size:18px;margin-top:2px}
+  pre{white-space:pre-wrap;background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:12px;font-size:12.5px;margin:8px 0 0;color:#e5e7eb}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div id="loginBox" class="card">
     <h1>Admin Access</h1>
-    <p>Sign in with your administrator account to manage AI settings.</p>
+    <p>Sign in with your administrator account to manage API keys, models, and limits.</p>
     <input id="loginId" placeholder="Email or @username" autocomplete="username"/>
     <input id="loginPw" type="password" placeholder="Password" autocomplete="current-password"/>
     <div class="row" style="margin-top:12px">
-      <button id="loginBtn" onclick="doLogin()">Sign In</button>
+      <button id="loginBtn">Sign In</button>
     </div>
     <div id="loginMsg" class="msg bad"></div>
   </div>
 
   <div id="panelBox" class="hidden">
-    <div class="card row">
-      <div>
-        <h1>AI Control Panel</h1>
-        <p id="statLine">Loading...</p>
+    <div class="card">
+      <div class="row">
+        <div>
+          <h1>AI Control Center</h1>
+          <p id="statusLine">Ready</p>
+        </div>
+        <div class="row">
+          <button id="refreshBtn" class="sec sm">Refresh</button>
+          <button id="exitBtn" class="danger sm">Exit</button>
+        </div>
       </div>
-      <button class="danger" onclick="doExit()">Exit</button>
+      <div class="stat-strip">
+        <div class="stat"><span class="muted">Today</span><b id="stToday">0</b></div>
+        <div class="stat"><span class="muted">Total</span><b id="stTotal">0</b></div>
+        <div class="stat"><span class="muted">Active Keys</span><b id="stKeys">0</b></div>
+      </div>
+      <div id="lastErrBox" class="hidden" style="margin-top:10px">
+        <div class="row">
+          <span class="msg bad" id="lastErrText" style="margin:0"></span>
+          <button id="clearErrBtn" class="sec sm">Clear Error</button>
+        </div>
+      </div>
     </div>
 
     <div class="card">
-      <h2>General</h2>
-      <label class="row" style="margin-bottom:10px">
-        <span>AI Summary enabled</span>
-        <input id="sumEnabled" type="checkbox" style="width:auto;margin:0"/>
-      </label>
-      <label class="muted">Daily limit per user</label>
-      <input id="dailyLimit" type="number" min="1" max="200"/>
+      <h2>Add API Key (encrypted)</h2>
+      <div class="grid2">
+        <div>
+          <label class="muted">Provider</label>
+          <select id="newKeyProv">
+            <option value="groq">groq</option>
+            <option value="gemini">gemini</option>
+            <option value="openai">openai</option>
+            <option value="openrouter">openrouter</option>
+            <option value="together">together</option>
+            <option value="deepseek">deepseek</option>
+            <option value="custom">custom (OpenAI-compatible)</option>
+          </select>
+        </div>
+        <div>
+          <label class="muted">Label / Name</label>
+          <input id="newKeyName" placeholder="e.g. groq_backup_1"/>
+        </div>
+      </div>
+      <div id="customUrlWrap" class="hidden" style="margin-top:6px">
+        <label class="muted">Base URL (e.g. https://api.example.com/v1)</label>
+        <input id="newKeyUrl" placeholder="https://api.example.com/v1"/>
+      </div>
+      <div style="margin-top:6px">
+        <label class="muted">API Key Value (stored encrypted, never shown again)</label>
+        <input id="newKeyVal" type="password" placeholder="gsk_... / AIza... / sk-..."/>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="addKeyBtn">Add Key</button>
+        <span id="addKeyMsg" class="msg"></span>
+      </div>
     </div>
 
     <div class="card">
-      <h2>Models per Provider</h2>
+      <h2>API Keys Pool</h2>
+      <p class="muted">Panel keys are encrypted in D1; ENV keys come from Cloudflare Worker Secrets.</p>
+      <div id="keysBox"></div>
+    </div>
+
+    <div class="card">
+      <h2>Models &amp; Live Discovery</h2>
       <div id="modelsBox"></div>
     </div>
 
     <div class="card">
-      <h2>Detected Secrets (values stay hidden)</h2>
-      <div id="keysBox"></div>
+      <h2>Fallback Priority Order</h2>
+      <p class="muted">If the top provider hits rate limit or errors, the next one runs automatically.</p>
+      <div id="prioBox"></div>
     </div>
 
-    <div class="card row">
-      <button onclick="saveSettings()">Save Settings</button>
-      <span id="saveMsg" class="msg"></span>
+    <div class="card">
+      <h2>Generation &amp; Limits</h2>
+      <label class="row" style="margin-bottom:10px">
+        <span>AI Summary enabled</span>
+        <input id="sumEnabled" type="checkbox" style="width:auto;margin:0"/>
+      </label>
+      <div class="grid3">
+        <div>
+          <label class="muted">Daily Limit / User</label>
+          <input id="dailyLimit" type="number" min="1" max="500"/>
+        </div>
+        <div>
+          <label class="muted">Temperature (0–1.5)</label>
+          <input id="tempInput" type="number" step="0.05" min="0" max="1.5"/>
+        </div>
+        <div>
+          <label class="muted">Max Tokens</label>
+          <input id="maxTokInput" type="number" min="64" max="2048"/>
+        </div>
+      </div>
+      <div style="margin-top:8px">
+        <label class="muted">Request Timeout (seconds)</label>
+        <input id="timeoutInput" type="number" min="5" max="60"/>
+      </div>
+      <div style="margin-top:8px">
+        <label class="muted">System Prompt (AI Summary instructions)</label>
+        <textarea id="sysPromptInput"></textarea>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button id="saveBtn">Save All Settings</button>
+        <span id="saveMsg" class="msg"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Live Summary Test</h2>
+      <p class="muted">Test exactly what users see in the app when double-tapping AI Summary.</p>
+      <textarea id="testSample">Regular reading builds vocabulary naturally because you see words inside real context instead of isolated lists. Spending fifteen minutes daily on articles matched to your level improves speed, grammar intuition, and confidence for exams.</textarea>
+      <div class="row" style="margin-top:8px">
+        <button id="runTestBtn" class="sec">Run Test Summary</button>
+        <span id="testMeta" class="muted"></span>
+      </div>
+      <pre id="testOut" class="hidden"></pre>
     </div>
   </div>
 </div>
@@ -787,6 +1007,18 @@ let ADM_TOKEN = '';
 let STATE = null;
 
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+document.getElementById('loginBtn').addEventListener('click', doLogin);
+document.getElementById('exitBtn').addEventListener('click', doExit);
+document.getElementById('refreshBtn').addEventListener('click', loadSettings);
+document.getElementById('saveBtn').addEventListener('click', saveSettings);
+document.getElementById('addKeyBtn').addEventListener('click', addPanelKey);
+document.getElementById('clearErrBtn').addEventListener('click', clearLastError);
+document.getElementById('runTestBtn').addEventListener('click', runTestSummary);
+document.getElementById('newKeyProv').addEventListener('change', ()=>{
+  const isCustom = document.getElementById('newKeyProv').value === 'custom';
+  document.getElementById('customUrlWrap').classList.toggle('hidden', !isCustom);
+});
 
 async function doLogin(){
   const btn=document.getElementById('loginBtn');
@@ -819,46 +1051,42 @@ async function doExit(){
 async function loadSettings(){
   const r=await fetch('/v1/admin/ai/settings',{headers:{'X-Admin-Token':ADM_TOKEN}});
   const d=await r.json();
-  if(!r.ok) throw new Error(d.error||'Failed to load');
+  if(!r.ok){document.getElementById('saveMsg').textContent=d.error||'Load failed';return;}
   STATE=d;
+  document.getElementById('stToday').textContent=String(d.today_count||0);
+  document.getElementById('stTotal').textContent=String(d.total_count||0);
+  const activeCount=(d.keys||[]).filter(k=>!((d.disabled_keys||[]).includes(k.name)) && k.enabled!==false).length;
+  document.getElementById('stKeys').textContent=String(activeCount);
+  document.getElementById('statusLine').textContent=d.last_status?('Last used: '+d.last_status):'No requests yet';
+  const errBox=document.getElementById('lastErrBox');
+  if(d.last_error){
+    errBox.classList.remove('hidden');
+    document.getElementById('lastErrText').textContent='Last error: '+d.last_error;
+  }else{
+    errBox.classList.add('hidden');
+  }
   document.getElementById('sumEnabled').checked=!!d.summary_enabled;
   document.getElementById('dailyLimit').value=d.daily_limit||20;
-  document.getElementById('statLine').textContent='Today: '+(d.today_count||0)+' requests · Keys: '+d.keys.length+(d.last_status?' · Last: '+d.last_status:'');
-  renderModels();
+  document.getElementById('tempInput').value=d.temperature??0.3;
+  document.getElementById('maxTokInput').value=d.max_tokens||320;
+  document.getElementById('timeoutInput').value=d.timeout_sec||25;
+  document.getElementById('sysPromptInput').value=d.system_prompt||'';
   renderKeys();
-}
-
-function renderModels(){
-  const box=document.getElementById('modelsBox');
-  const providers=[...new Set(STATE.keys.map(k=>k.provider))];
-  if(!providers.length){box.innerHTML='<p class="muted">No ai_* secrets detected yet.</p>';return;}
-  box.innerHTML=providers.map(p=>{
-    const val=(STATE.models&&STATE.models[p])||STATE.resolved_models[p]||'';
-    return '<div style="margin-bottom:12px"><div class="row"><span class="badge">'+esc(p)+'</span><button class="sec" data-load-models="'+esc(p)+'">Load Live Models</button></div><input id="mod_'+esc(p)+'" list="list_'+esc(p)+'" value="'+esc(val)+'" placeholder="Model ID"/><datalist id="list_'+esc(p)+'"></datalist></div>';
-  }).join('');
-  box.querySelectorAll('[data-load-models]').forEach(btn=>{
-    btn.addEventListener('click',()=>loadLiveModels(btn.getAttribute('data-load-models')));
-  });
-}
-
-async function loadLiveModels(p){
-  const r=await fetch('/v1/admin/ai/models?provider='+encodeURIComponent(p),{headers:{'X-Admin-Token':ADM_TOKEN}});
-  const d=await r.json();
-  const dl=document.getElementById('list_'+p);
-  if(r.ok&&Array.isArray(d.models)&&dl){
-    dl.innerHTML=d.models.map(m=>'<option value="'+esc(m)+'"></option>').join('');
-    document.getElementById('saveMsg').textContent=d.models.length+' models loaded for '+p;
-  }else{
-    document.getElementById('saveMsg').textContent=d.error||'Could not load models';
-  }
+  renderModels();
+  renderPriority();
 }
 
 function renderKeys(){
   const box=document.getElementById('keysBox');
-  if(!STATE.keys.length){box.innerHTML='<p class="muted">Add secrets like ai_groq_main in Cloudflare Worker Settings.</p>';return;}
+  if(!STATE.keys||!STATE.keys.length){
+    box.innerHTML='<p class="muted" style="margin-top:8px">No API keys yet. Add one above or in Cloudflare Secrets.</p>';
+    return;
+  }
   box.innerHTML=STATE.keys.map(k=>{
-    const off=STATE.disabled_keys.includes(k.name);
-    return '<div class="key-item"><div><strong>'+esc(k.name)+'</strong> <span class="badge">'+esc(k.provider)+'</span></div><div class="row"><label class="muted"><input type="checkbox" data-toggle-key="'+esc(k.name)+'" '+(off?'':'checked')+' style="width:auto;margin:0 4px 0 0"/>Active</label><button class="sec" data-test-key="'+esc(k.name)+'" data-test-prov="'+esc(k.provider)+'">Test</button></div></div>';
+    const off=STATE.disabled_keys.includes(k.name)||k.enabled===false;
+    const srcBadge=k.source==='env'?'<span class="badge env">ENV</span>':'<span class="badge">PANEL</span>';
+    const delBtn=k.source==='panel'?'<button class="danger sm" data-del-key="'+esc(k.id)+'">Delete</button>':'';
+    return '<div class="key-item"><div><strong>'+esc(k.name)+'</strong> '+srcBadge+' <span class="badge">'+esc(k.provider)+'</span> <span class="muted">'+esc(k.masked||'')+'</span></div><div class="row"><label class="muted"><input type="checkbox" data-toggle-key="'+esc(k.name)+'" '+(off?'':'checked')+' style="width:auto;margin:0 4px 0 0"/>Active</label><button class="sec sm" data-test-key="'+esc(k.name)+'" data-test-prov="'+esc(k.provider)+'">Test</button>'+delBtn+'</div></div>';
   }).join('');
   box.querySelectorAll('[data-toggle-key]').forEach(el=>{
     el.addEventListener('change',()=>toggleKey(el.getAttribute('data-toggle-key'),el.checked));
@@ -866,12 +1094,87 @@ function renderKeys(){
   box.querySelectorAll('[data-test-key]').forEach(btn=>{
     btn.addEventListener('click',()=>testKey(btn.getAttribute('data-test-key'),btn.getAttribute('data-test-prov')));
   });
+  box.querySelectorAll('[data-del-key]').forEach(btn=>{
+    btn.addEventListener('click',()=>deletePanelKey(btn.getAttribute('data-del-key')));
+  });
+}
+
+function renderModels(){
+  const box=document.getElementById('modelsBox');
+  const providers=[...new Set(['groq','gemini','openai','openrouter','together','deepseek',...(STATE.keys||[]).map(k=>k.provider)])];
+  box.innerHTML=providers.map(p=>{
+    const val=(STATE.models&&STATE.models[p])||(STATE.resolved_models&&STATE.resolved_models[p])||'';
+    return '<div style="margin-bottom:10px"><div class="row"><span class="badge">'+esc(p)+'</span><button class="sec sm" data-load-models="'+esc(p)+'">Load Live Models</button></div><input id="mod_'+esc(p)+'" list="list_'+esc(p)+'" value="'+esc(val)+'" placeholder="Model ID"/><datalist id="list_'+esc(p)+'"></datalist></div>';
+  }).join('');
+  box.querySelectorAll('[data-load-models]').forEach(btn=>{
+    btn.addEventListener('click',()=>loadLiveModels(btn.getAttribute('data-load-models')));
+  });
+}
+
+function renderPriority(){
+  const box=document.getElementById('prioBox');
+  const list=STATE.priority||['groq','gemini','openai','openrouter','together','deepseek','custom'];
+  box.innerHTML=list.map((p,idx)=>{
+    return '<div class="prio-item"><div><strong>'+(idx+1)+'.</strong> <span class="badge">'+esc(p)+'</span></div><div class="row"><button class="sec sm" data-prio-up="'+idx+'" '+(idx===0?'disabled':'')+'>Up</button><button class="sec sm" data-prio-dn="'+idx+'" '+(idx===list.length-1?'disabled':'')+'>Down</button></div></div>';
+  }).join('');
+  box.querySelectorAll('[data-prio-up]').forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      const i=Number(btn.getAttribute('data-prio-up'));
+      if(i>0){const t=list[i-1];list[i-1]=list[i];list[i]=t;STATE.priority=list;renderPriority();}
+    });
+  });
+  box.querySelectorAll('[data-prio-dn]').forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      const i=Number(btn.getAttribute('data-prio-dn'));
+      if(i<list.length-1){const t=list[i+1];list[i+1]=list[i];list[i]=t;STATE.priority=list;renderPriority();}
+    });
+  });
 }
 
 function toggleKey(name,on){
   const set=new Set(STATE.disabled_keys||[]);
   if(on) set.delete(name); else set.add(name);
   STATE.disabled_keys=[...set];
+}
+
+async function addPanelKey(){
+  const msg=document.getElementById('addKeyMsg');
+  msg.className='msg muted'; msg.textContent='Saving encrypted key...';
+  const payload={
+    provider:document.getElementById('newKeyProv').value,
+    name:document.getElementById('newKeyName').value.trim(),
+    base_url:document.getElementById('newKeyUrl').value.trim(),
+    value:document.getElementById('newKeyVal').value.trim(),
+  };
+  const r=await fetch('/v1/admin/ai/keys',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':ADM_TOKEN},body:JSON.stringify(payload)});
+  const d=await r.json();
+  if(r.ok){
+    msg.className='msg ok'; msg.textContent='Added '+d.name+' ('+d.masked+')';
+    document.getElementById('newKeyVal').value='';
+    document.getElementById('newKeyName').value='';
+    await loadSettings();
+  }else{
+    msg.className='msg bad'; msg.textContent=d.error||'Could not add key';
+  }
+}
+
+async function deletePanelKey(id){
+  if(!confirm('Delete this API key?')) return;
+  const r=await fetch('/v1/admin/ai/keys/'+encodeURIComponent(id),{method:'DELETE',headers:{'X-Admin-Token':ADM_TOKEN}});
+  if(r.ok) await loadSettings();
+}
+
+async function loadLiveModels(p){
+  const msg=document.getElementById('saveMsg');
+  const r=await fetch('/v1/admin/ai/models?provider='+encodeURIComponent(p),{headers:{'X-Admin-Token':ADM_TOKEN}});
+  const d=await r.json();
+  const dl=document.getElementById('list_'+p);
+  if(r.ok&&Array.isArray(d.models)&&dl){
+    dl.innerHTML=d.models.map(m=>'<option value="'+esc(m)+'"></option>').join('');
+    msg.className='msg ok'; msg.textContent=d.models.length+' models loaded for '+p;
+  }else{
+    msg.className='msg bad'; msg.textContent=d.error||'Could not load models';
+  }
 }
 
 async function testKey(name,provider){
@@ -884,26 +1187,50 @@ async function testKey(name,provider){
   else{msg.className='msg bad';msg.textContent=name+' error: '+(d.error||'failed');}
 }
 
+async function clearLastError(){
+  await fetch('/v1/admin/ai/settings',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':ADM_TOKEN},body:JSON.stringify({clear_error:true})});
+  await loadSettings();
+}
+
+async function runTestSummary(){
+  const out=document.getElementById('testOut');
+  const meta=document.getElementById('testMeta');
+  out.classList.remove('hidden'); out.textContent='Running...'; meta.textContent='';
+  const t0=Date.now();
+  const r=await fetch('/v1/ai/summarize',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'Reading Habit',body:document.getElementById('testSample').value})});
+  const d=await r.json();
+  meta.textContent=(Date.now()-t0)+' ms';
+  out.textContent=r.ok&&d.summary?d.summary:('Error: '+(d.error||'failed'));
+}
+
 async function saveSettings(){
   const models={};
-  const providers=[...new Set(STATE.keys.map(k=>k.provider))];
-  providers.forEach(p=>{const el=document.getElementById('mod_'+p);if(el&&el.value.trim()) models[p]=el.value.trim();});
+  ['groq','gemini','openai','openrouter','together','deepseek','custom'].forEach(p=>{
+    const el=document.getElementById('mod_'+p);
+    if(el&&el.value.trim()) models[p]=el.value.trim();
+  });
   const payload={
     summary_enabled:document.getElementById('sumEnabled').checked,
     daily_limit:Number(document.getElementById('dailyLimit').value)||20,
+    temperature:Number(document.getElementById('tempInput').value),
+    max_tokens:Number(document.getElementById('maxTokInput').value)||320,
+    timeout_sec:Number(document.getElementById('timeoutInput').value)||25,
+    system_prompt:document.getElementById('sysPromptInput').value.trim(),
     models,
+    priority:STATE.priority,
     disabled_keys:STATE.disabled_keys||[],
   };
   const msg=document.getElementById('saveMsg');
   const r=await fetch('/v1/admin/ai/settings',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':ADM_TOKEN},body:JSON.stringify(payload)});
   const d=await r.json();
-  if(r.ok){msg.className='msg ok';msg.textContent='Saved!';await loadSettings();}
+  if(r.ok){msg.className='msg ok';msg.textContent='All settings saved!';await loadSettings();}
   else{msg.className='msg bad';msg.textContent=d.error||'Save failed';}
 }
 </script>
 </body>
 </html>`;
 }
+
 
 export default {
   async fetch(request, env) {
@@ -915,10 +1242,10 @@ export default {
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
     try {
-      // ── Hidden AI Control Panel Page (path controlled by ADMIN_PANEL_PATH) ─
+      // ── Hidden AI Control Center Page (path controlled by ADMIN_PANEL_PATH) ─
       const hiddenPath = String(env.ADMIN_PANEL_PATH || '/panel-ai-9x7k').trim().replace(/\/+$/, '');
       if (path === hiddenPath && request.method === 'GET') {
-        return new Response(buildHiddenAiAdminHtml(hiddenPath), {
+        return new Response(buildHiddenAiAdminHtml(), {
           status: 200,
           headers: {
             'Content-Type': 'text/html; charset=utf-8',
@@ -928,24 +1255,24 @@ export default {
         });
       }
 
-      // ── Admin AI Settings Endpoints (X-Admin-Token required) ──────────────
+      // ── Admin AI Settings & Encrypted Key Endpoints (X-Admin-Token required) ─
       if (path === '/v1/admin/ai/settings' && request.method === 'GET') {
         const adm = await getAdminSession(request, env);
         if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
         const cfg = await loadAiSettings(env);
-        const keys = discoverAiKeys(env);
+        const keys = await loadAllAiKeys(env, false);
         const resolved = {};
-        for (const p of Object.keys(AI_PROVIDERS)) {
-          resolved[p] = resolveModelForProvider(p, cfg, env);
-        }
+        for (const p of Object.keys(AI_PROVIDERS)) resolved[p] = resolveModelForProvider(p, cfg, env);
         const day = nowIso().slice(0, 10);
-        const uRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM ai_usage WHERE day = ?').bind(day).first().catch(() => ({ cnt: 0 }));
+        const todayRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM ai_usage WHERE day = ?').bind(day).first().catch(() => ({ cnt: 0 }));
+        const totalRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM ai_usage').first().catch(() => ({ cnt: 0 }));
         return json({
           ok: true,
           ...cfg,
           resolved_models: resolved,
-          today_count: Number(uRow?.cnt || 0),
-          keys: keys.map((k) => ({ name: k.name, provider: k.provider })),
+          today_count: Number(todayRow?.cnt || 0),
+          total_count: Number(totalRow?.cnt || 0),
+          keys: keys.map((k) => ({ id: k.id || '', name: k.name, provider: k.provider, source: k.source, masked: k.masked, enabled: k.enabled !== false, base_url: k.base_url || '' })),
         });
       }
 
@@ -955,31 +1282,70 @@ export default {
         const body = await request.json().catch(() => null);
         if (!body || typeof body !== 'object') return json({ ok: false, error: 'Invalid payload' }, 400);
         const prev = await loadAiSettings(env);
+        if (body.clear_error) {
+          const updated_at = await saveAiSettings(env, { ...prev, last_error: '' });
+          return json({ ok: true, updated_at });
+        }
         const next = {
           ...prev,
-          summary_enabled: body.summary_enabled !== false,
-          daily_limit: Math.max(1, Math.min(200, Number(body.daily_limit || prev.daily_limit || 20))),
+          summary_enabled: body.summary_enabled !== undefined ? Boolean(body.summary_enabled) : prev.summary_enabled,
+          daily_limit: body.daily_limit !== undefined ? Math.max(1, Math.min(500, Number(body.daily_limit) || 20)) : prev.daily_limit,
+          temperature: body.temperature !== undefined && !Number.isNaN(Number(body.temperature)) ? Math.max(0, Math.min(1.5, Number(body.temperature))) : prev.temperature,
+          max_tokens: body.max_tokens !== undefined ? Math.max(64, Math.min(2048, Number(body.max_tokens) || 320)) : prev.max_tokens,
+          timeout_sec: body.timeout_sec !== undefined ? Math.max(5, Math.min(60, Number(body.timeout_sec) || 25)) : prev.timeout_sec,
+          system_prompt: body.system_prompt ? String(body.system_prompt).slice(0, 1200) : prev.system_prompt,
           models: body.models && typeof body.models === 'object' ? body.models : prev.models,
+          priority: Array.isArray(body.priority) && body.priority.length ? body.priority.map(String) : prev.priority,
           disabled_keys: Array.isArray(body.disabled_keys) ? body.disabled_keys.map(String) : prev.disabled_keys,
         };
         const updated_at = await saveAiSettings(env, next);
         return json({ ok: true, updated_at });
       }
 
+      if (path === '/v1/admin/ai/keys' && request.method === 'POST') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        const body = await request.json().catch(() => ({}));
+        const provider = String(body?.provider || '').trim().toLowerCase();
+        const rawVal = String(body?.value || '').trim();
+        const baseUrl = String(body?.base_url || '').trim();
+        if (!AI_PROVIDERS[provider]) return json({ ok: false, error: 'Unsupported provider' }, 400);
+        if (!rawVal || rawVal.length < 8) return json({ ok: false, error: 'Invalid API key value' }, 400);
+        if (provider === 'custom' && !baseUrl.startsWith('http')) return json({ ok: false, error: 'Custom provider requires a valid Base URL' }, 400);
+        const name = String(body?.name || `ai_${provider}_${randomHex(3)}`).trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+        const enc = await encryptSecret(env, rawVal);
+        const id = `aik_${randomHex(6)}`;
+        const masked = maskKey(rawVal);
+        await ensureAiTables(env);
+        await env.DB.prepare(
+          'INSERT INTO ai_keys (id, name, provider, base_url, masked, enc_value, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
+        ).bind(id, name, provider, baseUrl, masked, enc, nowIso()).run();
+        return json({ ok: true, id, name, provider, masked });
+      }
+
+      const aiKeyDelMatch = path.match(/^\/v1\/admin\/ai\/keys\/([^/]+)$/);
+      if (aiKeyDelMatch && request.method === 'DELETE') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        const id = decodeURIComponent(aiKeyDelMatch[1]);
+        await ensureAiTables(env);
+        await env.DB.prepare('DELETE FROM ai_keys WHERE id = ?').bind(id).run();
+        return json({ ok: true, deleted: true });
+      }
+
       if (path === '/v1/admin/ai/models' && request.method === 'GET') {
         const adm = await getAdminSession(request, env);
         if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
         const provider = String(url.searchParams.get('provider') || '').trim().toLowerCase();
-        const meta = AI_PROVIDERS[provider];
-        if (!meta) return json({ ok: false, error: 'Unknown provider' }, 400);
-        const keyEntry = discoverAiKeys(env).find((k) => k.provider === provider);
-        if (!keyEntry) return json({ ok: false, error: 'No key found for provider' }, 404);
-        let r;
-        if (meta.type === 'gemini') {
-          r = await fetch(`${meta.modelsUrl}?key=${encodeURIComponent(keyEntry.value)}`);
-        } else {
-          r = await fetch(meta.modelsUrl, { headers: { Authorization: `Bearer ${keyEntry.value}` } });
-        }
+        if (!AI_PROVIDERS[provider]) return json({ ok: false, error: 'Unknown provider' }, 400);
+        const keys = await loadAllAiKeys(env, true);
+        const keyEntry = keys.find((k) => k.provider === provider && k.value);
+        if (!keyEntry) return json({ ok: false, error: 'No key found for ' + provider }, 404);
+        const meta = getProviderUrls(keyEntry);
+        if (!meta.modelsUrl) return json({ ok: false, error: 'No models URL for ' + provider }, 400);
+        const r = meta.type === 'gemini'
+          ? await fetch(`${meta.modelsUrl}?key=${encodeURIComponent(keyEntry.value)}`)
+          : await fetch(meta.modelsUrl, { headers: { Authorization: `Bearer ${keyEntry.value}` } });
         const data = await r.json().catch(() => ({}));
         if (!r.ok) return json({ ok: false, error: `HTTP ${r.status}` }, 502);
         const models = meta.type === 'gemini'
@@ -993,25 +1359,24 @@ export default {
         if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
         const body = await request.json().catch(() => ({}));
         const keyName = String(body?.key_name || '').trim();
-        const keyEntry = discoverAiKeys(env).find((k) => k.name === keyName);
-        if (!keyEntry) return json({ ok: false, error: 'Key not found' }, 404);
+        const keys = await loadAllAiKeys(env, true);
+        const keyEntry = keys.find((k) => k.name === keyName && k.value);
+        if (!keyEntry) return json({ ok: false, error: 'Key not found or empty' }, 404);
         const cfg = await loadAiSettings(env);
         const model = String(body?.model || '').trim() || resolveModelForProvider(keyEntry.provider, cfg, env);
         const t0 = Date.now();
         try {
-          await callAiProvider(keyEntry, model, 'Reply with OK only.');
+          await callAiProvider(keyEntry, model, 'Reply with OK only.', { ...cfg, max_tokens: 16, temperature: 0 });
           return json({ ok: true, key_name: keyName, model, latency_ms: Date.now() - t0 });
         } catch (err) {
           return json({ ok: false, error: String(err?.message || err), model }, 502);
         }
       }
 
-      // ── Public AI Summary Endpoint (no provider/model/key info exposed) ───
+      // ── Public AI Summary Endpoint (zero provider/model/key leakage) ──────
       if (path === '/v1/ai/summarize' && request.method === 'POST') {
         const cfg = await loadAiSettings(env);
-        if (!cfg.summary_enabled) {
-          return json({ ok: false, error: 'Summary is currently disabled.' }, 503);
-        }
+        if (!cfg.summary_enabled) return json({ ok: false, error: 'Summary is currently disabled.' }, 503);
         const session = await getSessionUser(request, env);
         const userId = session ? session.user.id : (request.headers.get('CF-Connecting-IP') || 'anon');
         const day = nowIso().slice(0, 10);
@@ -1026,21 +1391,21 @@ export default {
         const text = String(body?.body || '').trim().slice(0, 8000);
         if (text.length < 40) return json({ ok: false, error: 'Article text is too short to summarize.' }, 400);
 
-        const activeKeys = discoverAiKeys(env).filter((k) => !cfg.disabled_keys.includes(k.name));
-        if (!activeKeys.length) {
-          return json({ ok: false, error: 'Summary is not available right now.' }, 503);
-        }
+        const allKeys = await loadAllAiKeys(env, true);
+        const activeKeys = allKeys.filter((k) => k.value && k.enabled !== false && !cfg.disabled_keys.includes(k.name));
+        if (!activeKeys.length) return json({ ok: false, error: 'Summary is not available right now.' }, 503);
         const ordered = [...activeKeys].sort((a, b) => {
           const ia = cfg.priority.indexOf(a.provider);
           const ib = cfg.priority.indexOf(b.provider);
           return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
         });
-        const promptText = `Title: ${title}\n\nArticle:\n${text}\n\nProvide a crisp summary in 3-5 short bullet points followed by 2-3 Key Words.`;
+        const promptText = `Title: ${title}\n\nArticle:\n${text}`;
         let lastErr = '';
         for (const k of ordered) {
           const model = resolveModelForProvider(k.provider, cfg, env);
+          if (!model) continue;
           try {
-            const summary = await callAiProvider(k, model, promptText);
+            const summary = await callAiProvider(k, model, promptText, cfg);
             await env.DB.prepare(
               'INSERT INTO ai_usage (user_id, day, feature, provider, model, key_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
             ).bind(userId, day, 'summary', k.provider, model, k.name, nowIso()).run().catch(() => {});
