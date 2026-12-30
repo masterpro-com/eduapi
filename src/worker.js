@@ -551,6 +551,351 @@ async function createSessionWithAlert(env, request, userId, body, isNewAccount =
   return token;
 }
 
+
+// ── Dynamic AI Key Pool & Hidden Admin Control Panel ──────────────────────
+const AI_PROVIDERS = {
+  groq: {
+    chatUrl: 'https://api.groq.com/openai/v1/chat/completions',
+    modelsUrl: 'https://api.groq.com/openai/v1/models',
+    defaultModel: 'openai/gpt-oss-20b',
+    type: 'openai',
+  },
+  openai: {
+    chatUrl: 'https://api.openai.com/v1/chat/completions',
+    modelsUrl: 'https://api.openai.com/v1/models',
+    defaultModel: 'gpt-4o-mini',
+    type: 'openai',
+  },
+  openrouter: {
+    chatUrl: 'https://openrouter.ai/api/v1/chat/completions',
+    modelsUrl: 'https://openrouter.ai/api/v1/models',
+    defaultModel: 'openai/gpt-4o-mini',
+    type: 'openai',
+  },
+  together: {
+    chatUrl: 'https://api.together.xyz/v1/chat/completions',
+    modelsUrl: 'https://api.together.xyz/v1/models',
+    defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+    type: 'openai',
+  },
+  deepseek: {
+    chatUrl: 'https://api.deepseek.com/chat/completions',
+    modelsUrl: 'https://api.deepseek.com/models',
+    defaultModel: 'deepseek-chat',
+    type: 'openai',
+  },
+  gemini: {
+    chatUrl: 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
+    modelsUrl: 'https://generativelanguage.googleapis.com/v1beta/models',
+    defaultModel: 'gemini-2.5-flash',
+    type: 'gemini',
+  },
+};
+
+function discoverAiKeys(env) {
+  const keys = [];
+  for (const name of Object.keys(env || {})) {
+    const lower = name.toLowerCase();
+    if (!lower.startsWith('ai_')) continue;
+    if (lower.startsWith('ai_model_') || lower.startsWith('ai_models_')) continue;
+    const val = typeof env[name] === 'string' ? env[name].trim() : '';
+    if (!val) continue;
+    const parts = lower.split('_');
+    const provider = parts[1] || '';
+    if (!AI_PROVIDERS[provider]) continue;
+    keys.push({ name, provider, value: val });
+  }
+  return keys.sort((a, b) => a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name));
+}
+
+async function ensureAiTables(env) {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS ai_settings (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`
+  ).run();
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS ai_usage (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      day TEXT NOT NULL,
+      feature TEXT NOT NULL,
+      provider TEXT DEFAULT '',
+      model TEXT DEFAULT '',
+      key_name TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    )`
+  ).run();
+}
+
+async function loadAiSettings(env) {
+  await ensureAiTables(env);
+  const row = await env.DB.prepare("SELECT value_json FROM ai_settings WHERE key = 'default' LIMIT 1").first();
+  const parsed = row ? JSON.parse(row.value_json) : {};
+  return {
+    summary_enabled: parsed.summary_enabled !== false,
+    daily_limit: Math.max(1, Math.min(200, Number(parsed.daily_limit || 20))),
+    models: parsed.models && typeof parsed.models === 'object' ? parsed.models : {},
+    disabled_keys: Array.isArray(parsed.disabled_keys) ? parsed.disabled_keys.map(String) : [],
+    priority: Array.isArray(parsed.priority) && parsed.priority.length ? parsed.priority.map(String) : ['groq', 'gemini', 'openai', 'openrouter', 'together', 'deepseek'],
+    last_status: String(parsed.last_status || ''),
+    last_error: String(parsed.last_error || ''),
+    last_used_at: String(parsed.last_used_at || ''),
+  };
+}
+
+async function saveAiSettings(env, cfg) {
+  await ensureAiTables(env);
+  const ts = nowIso();
+  await env.DB.prepare(
+    `INSERT INTO ai_settings (key, value_json, updated_at)
+     VALUES ('default', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+  ).bind(JSON.stringify(cfg), ts).run();
+  return ts;
+}
+
+function resolveModelForProvider(provider, cfg, env) {
+  const fromDb = String(cfg?.models?.[provider] || '').trim();
+  if (fromDb) return fromDb;
+  const fromEnv = String(env[`ai_model_${provider}`] || env[`AI_MODEL_${provider.toUpperCase()}`] || '').trim();
+  if (fromEnv) return fromEnv.split(',')[0].trim();
+  return AI_PROVIDERS[provider]?.defaultModel || '';
+}
+
+async function callAiProvider(keyEntry, model, promptText) {
+  const meta = AI_PROVIDERS[keyEntry.provider];
+  if (!meta) throw new Error('Unsupported provider');
+  if (meta.type === 'gemini') {
+    const url = `${meta.chatUrl.replace('{model}', encodeURIComponent(model))}?key=${encodeURIComponent(keyEntry.value)}`;
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: promptText }] }],
+        generationConfig: { temperature: 0.3, maxOutputTokens: 320 },
+      }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`HTTP ${r.status}: ${data?.error?.message || 'request failed'}`);
+    const out = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    if (!String(out).trim()) throw new Error('Empty response');
+    return String(out).trim();
+  }
+  const r = await fetch(meta.chatUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${keyEntry.value}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: 'You summarize English learning articles concisely in clear bullet points (3-5 short bullets plus 2-3 key vocabulary words). Do not mention models or APIs.' },
+        { role: 'user', content: promptText },
+      ],
+      temperature: 0.3,
+      max_tokens: 320,
+    }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`HTTP ${r.status}: ${data?.error?.message || 'request failed'}`);
+  const out = data?.choices?.[0]?.message?.content || '';
+  if (!String(out).trim()) throw new Error('Empty response');
+  return String(out).trim();
+}
+
+function buildHiddenAiAdminHtml(panelPath) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="robots" content="noindex,nofollow"/>
+<title>Control Panel</title>
+<style>
+  :root{--bg:#0b1120;--card:#111827;--border:#1f2937;--fg:#f3f4f6;--muted:#9ca3af;--acc:#3b82f6;--ok:#10b981;--err:#ef4444;}
+  *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
+  body{margin:0;background:var(--bg);color:var(--fg);padding:16px}
+  .wrap{max-width:680px;margin:0 auto}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:18px;margin-bottom:14px}
+  h1{font-size:19px;margin:0 0 6px} h2{font-size:15px;margin:0 0 10px}
+  p,.muted{color:var(--muted);font-size:13px;margin:0}
+  input,select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#0f172a;color:var(--fg);font-size:14px;margin-top:6px}
+  button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:10px 14px;font-weight:600;cursor:pointer;font-size:13px}
+  button.sec{background:#1f2937;color:var(--fg)} button.danger{background:var(--err)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+  .key-item{border:1px solid var(--border);border-radius:12px;padding:10px 12px;margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+  .badge{font-size:11px;padding:2px 8px;border-radius:99px;background:#1e3a8a;color:#bfdbfe;text-transform:uppercase}
+  .msg{font-size:13px;margin-top:8px} .ok{color:var(--ok)} .bad{color:var(--err)}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="loginBox" class="card">
+    <h1>Admin Access</h1>
+    <p>Sign in with your administrator account to manage AI settings.</p>
+    <input id="loginId" placeholder="Email or @username" autocomplete="username"/>
+    <input id="loginPw" type="password" placeholder="Password" autocomplete="current-password"/>
+    <div class="row" style="margin-top:12px">
+      <button id="loginBtn" onclick="doLogin()">Sign In</button>
+    </div>
+    <div id="loginMsg" class="msg bad"></div>
+  </div>
+
+  <div id="panelBox" class="hidden">
+    <div class="card row">
+      <div>
+        <h1>AI Control Panel</h1>
+        <p id="statLine">Loading...</p>
+      </div>
+      <button class="danger" onclick="doExit()">Exit</button>
+    </div>
+
+    <div class="card">
+      <h2>General</h2>
+      <label class="row" style="margin-bottom:10px">
+        <span>AI Summary enabled</span>
+        <input id="sumEnabled" type="checkbox" style="width:auto;margin:0"/>
+      </label>
+      <label class="muted">Daily limit per user</label>
+      <input id="dailyLimit" type="number" min="1" max="200"/>
+    </div>
+
+    <div class="card">
+      <h2>Models per Provider</h2>
+      <div id="modelsBox"></div>
+    </div>
+
+    <div class="card">
+      <h2>Detected Secrets (values stay hidden)</h2>
+      <div id="keysBox"></div>
+    </div>
+
+    <div class="card row">
+      <button onclick="saveSettings()">Save Settings</button>
+      <span id="saveMsg" class="msg"></span>
+    </div>
+  </div>
+</div>
+<script>
+let ADM_TOKEN = '';
+let STATE = null;
+
+function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+async function doLogin(){
+  const btn=document.getElementById('loginBtn');
+  const msg=document.getElementById('loginMsg');
+  msg.textContent=''; btn.disabled=true;
+  try{
+    const id=document.getElementById('loginId').value.trim();
+    const pw=document.getElementById('loginPw').value;
+    const r1=await fetch('/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identifier:id,password:pw})});
+    const d1=await r1.json();
+    if(!r1.ok||!d1.token) throw new Error(d1.error||'Login failed');
+    const r2=await fetch('/v1/admin/session',{method:'POST',headers:{'Authorization':'Bearer '+d1.token}});
+    const d2=await r2.json();
+    if(!r2.ok||!d2.admin_token) throw new Error(d2.error||'Admin access denied');
+    ADM_TOKEN=d2.admin_token;
+    document.getElementById('loginBox').classList.add('hidden');
+    document.getElementById('panelBox').classList.remove('hidden');
+    await loadSettings();
+  }catch(e){msg.textContent=e.message;}finally{btn.disabled=false;}
+}
+
+async function doExit(){
+  if(ADM_TOKEN){await fetch('/v1/admin/exit',{method:'POST',headers:{'X-Admin-Token':ADM_TOKEN}}).catch(()=>{});}
+  ADM_TOKEN=''; STATE=null;
+  document.getElementById('panelBox').classList.add('hidden');
+  document.getElementById('loginBox').classList.remove('hidden');
+  document.getElementById('loginPw').value='';
+}
+
+async function loadSettings(){
+  const r=await fetch('/v1/admin/ai/settings',{headers:{'X-Admin-Token':ADM_TOKEN}});
+  const d=await r.json();
+  if(!r.ok) throw new Error(d.error||'Failed to load');
+  STATE=d;
+  document.getElementById('sumEnabled').checked=!!d.summary_enabled;
+  document.getElementById('dailyLimit').value=d.daily_limit||20;
+  document.getElementById('statLine').textContent='Today: '+(d.today_count||0)+' requests · Keys: '+d.keys.length+(d.last_status?' · Last: '+d.last_status:'');
+  renderModels();
+  renderKeys();
+}
+
+function renderModels(){
+  const box=document.getElementById('modelsBox');
+  const providers=[...new Set(STATE.keys.map(k=>k.provider))];
+  if(!providers.length){box.innerHTML='<p class="muted">No ai_* secrets detected yet.</p>';return;}
+  box.innerHTML=providers.map(p=>{
+    const val=(STATE.models&&STATE.models[p])||STATE.resolved_models[p]||'';
+    return '<div style="margin-bottom:12px"><div class="row"><span class="badge">'+esc(p)+'</span><button class="sec" onclick="loadLiveModels(\''+esc(p)+'\')">Load Live Models</button></div><input id="mod_'+esc(p)+'" list="list_'+esc(p)+'" value="'+esc(val)+'" placeholder="Model ID"/><datalist id="list_'+esc(p)+'"></datalist></div>';
+  }).join('');
+}
+
+async function loadLiveModels(p){
+  const r=await fetch('/v1/admin/ai/models?provider='+encodeURIComponent(p),{headers:{'X-Admin-Token':ADM_TOKEN}});
+  const d=await r.json();
+  const dl=document.getElementById('list_'+p);
+  if(r.ok&&Array.isArray(d.models)&&dl){
+    dl.innerHTML=d.models.map(m=>'<option value="'+esc(m)+'"></option>').join('');
+    document.getElementById('saveMsg').textContent=d.models.length+' models loaded for '+p;
+  }else{
+    document.getElementById('saveMsg').textContent=d.error||'Could not load models';
+  }
+}
+
+function renderKeys(){
+  const box=document.getElementById('keysBox');
+  if(!STATE.keys.length){box.innerHTML='<p class="muted">Add secrets like ai_groq_main in Cloudflare Worker Settings.</p>';return;}
+  box.innerHTML=STATE.keys.map(k=>{
+    const off=STATE.disabled_keys.includes(k.name);
+    return '<div class="key-item"><div><strong>'+esc(k.name)+'</strong> <span class="badge">'+esc(k.provider)+'</span></div><div class="row"><label class="muted"><input type="checkbox" '+(off?'':'checked')+' onchange="toggleKey(\''+esc(k.name)+'\',this.checked)" style="width:auto;margin:0 4px 0 0"/>Active</label><button class="sec" onclick="testKey(\''+esc(k.name)+'\',\''+esc(k.provider)+'\')">Test</button></div></div>';
+  }).join('');
+}
+
+function toggleKey(name,on){
+  const set=new Set(STATE.disabled_keys||[]);
+  if(on) set.delete(name); else set.add(name);
+  STATE.disabled_keys=[...set];
+}
+
+async function testKey(name,provider){
+  const msg=document.getElementById('saveMsg');
+  const model=(document.getElementById('mod_'+provider)||{}).value||'';
+  msg.className='msg muted'; msg.textContent='Testing '+name+'...';
+  const r=await fetch('/v1/admin/ai/test',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':ADM_TOKEN},body:JSON.stringify({key_name:name,model})});
+  const d=await r.json();
+  if(r.ok&&d.ok){msg.className='msg ok';msg.textContent=name+' OK ('+d.latency_ms+' ms) · '+d.model;}
+  else{msg.className='msg bad';msg.textContent=name+' error: '+(d.error||'failed');}
+}
+
+async function saveSettings(){
+  const models={};
+  const providers=[...new Set(STATE.keys.map(k=>k.provider))];
+  providers.forEach(p=>{const el=document.getElementById('mod_'+p);if(el&&el.value.trim()) models[p]=el.value.trim();});
+  const payload={
+    summary_enabled:document.getElementById('sumEnabled').checked,
+    daily_limit:Number(document.getElementById('dailyLimit').value)||20,
+    models,
+    disabled_keys:STATE.disabled_keys||[],
+  };
+  const msg=document.getElementById('saveMsg');
+  const r=await fetch('/v1/admin/ai/settings',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':ADM_TOKEN},body:JSON.stringify(payload)});
+  const d=await r.json();
+  if(r.ok){msg.className='msg ok';msg.textContent='Saved!';await loadSettings();}
+  else{msg.className='msg bad';msg.textContent=d.error||'Save failed';}
+}
+</script>
+</body>
+</html>`;
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') {
@@ -561,13 +906,152 @@ export default {
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
     try {
+      // ── Hidden AI Control Panel Page (path controlled by ADMIN_PANEL_PATH) ─
+      const hiddenPath = String(env.ADMIN_PANEL_PATH || '/panel-ai-9x7k').trim().replace(/\/+$/, '');
+      if (path === hiddenPath && request.method === 'GET') {
+        return new Response(buildHiddenAiAdminHtml(hiddenPath), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Robots-Tag': 'noindex, nofollow',
+          },
+        });
+      }
+
+      // ── Admin AI Settings Endpoints (X-Admin-Token required) ──────────────
+      if (path === '/v1/admin/ai/settings' && request.method === 'GET') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        const cfg = await loadAiSettings(env);
+        const keys = discoverAiKeys(env);
+        const resolved = {};
+        for (const p of Object.keys(AI_PROVIDERS)) {
+          resolved[p] = resolveModelForProvider(p, cfg, env);
+        }
+        const day = nowIso().slice(0, 10);
+        const uRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM ai_usage WHERE day = ?').bind(day).first().catch(() => ({ cnt: 0 }));
+        return json({
+          ok: true,
+          ...cfg,
+          resolved_models: resolved,
+          today_count: Number(uRow?.cnt || 0),
+          keys: keys.map((k) => ({ name: k.name, provider: k.provider })),
+        });
+      }
+
+      if (path === '/v1/admin/ai/settings' && request.method === 'POST') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== 'object') return json({ ok: false, error: 'Invalid payload' }, 400);
+        const prev = await loadAiSettings(env);
+        const next = {
+          ...prev,
+          summary_enabled: body.summary_enabled !== false,
+          daily_limit: Math.max(1, Math.min(200, Number(body.daily_limit || prev.daily_limit || 20))),
+          models: body.models && typeof body.models === 'object' ? body.models : prev.models,
+          disabled_keys: Array.isArray(body.disabled_keys) ? body.disabled_keys.map(String) : prev.disabled_keys,
+        };
+        const updated_at = await saveAiSettings(env, next);
+        return json({ ok: true, updated_at });
+      }
+
+      if (path === '/v1/admin/ai/models' && request.method === 'GET') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        const provider = String(url.searchParams.get('provider') || '').trim().toLowerCase();
+        const meta = AI_PROVIDERS[provider];
+        if (!meta) return json({ ok: false, error: 'Unknown provider' }, 400);
+        const keyEntry = discoverAiKeys(env).find((k) => k.provider === provider);
+        if (!keyEntry) return json({ ok: false, error: 'No key found for provider' }, 404);
+        let r;
+        if (meta.type === 'gemini') {
+          r = await fetch(`${meta.modelsUrl}?key=${encodeURIComponent(keyEntry.value)}`);
+        } else {
+          r = await fetch(meta.modelsUrl, { headers: { Authorization: `Bearer ${keyEntry.value}` } });
+        }
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) return json({ ok: false, error: `HTTP ${r.status}` }, 502);
+        const models = meta.type === 'gemini'
+          ? (data.models || []).map((m) => String(m.name || '').replace(/^models\//, '')).filter(Boolean)
+          : (data.data || data || []).map((m) => String(m.id || '')).filter(Boolean);
+        return json({ ok: true, provider, models: models.sort() });
+      }
+
+      if (path === '/v1/admin/ai/test' && request.method === 'POST') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        const body = await request.json().catch(() => ({}));
+        const keyName = String(body?.key_name || '').trim();
+        const keyEntry = discoverAiKeys(env).find((k) => k.name === keyName);
+        if (!keyEntry) return json({ ok: false, error: 'Key not found' }, 404);
+        const cfg = await loadAiSettings(env);
+        const model = String(body?.model || '').trim() || resolveModelForProvider(keyEntry.provider, cfg, env);
+        const t0 = Date.now();
+        try {
+          await callAiProvider(keyEntry, model, 'Reply with OK only.');
+          return json({ ok: true, key_name: keyName, model, latency_ms: Date.now() - t0 });
+        } catch (err) {
+          return json({ ok: false, error: String(err?.message || err), model }, 502);
+        }
+      }
+
+      // ── Public AI Summary Endpoint (no provider/model/key info exposed) ───
+      if (path === '/v1/ai/summarize' && request.method === 'POST') {
+        const cfg = await loadAiSettings(env);
+        if (!cfg.summary_enabled) {
+          return json({ ok: false, error: 'Summary is currently disabled.' }, 503);
+        }
+        const session = await getSessionUser(request, env);
+        const userId = session ? session.user.id : (request.headers.get('CF-Connecting-IP') || 'anon');
+        const day = nowIso().slice(0, 10);
+        const uRow = await env.DB.prepare(
+          'SELECT COUNT(*) AS cnt FROM ai_usage WHERE user_id = ? AND day = ? AND feature = ?'
+        ).bind(userId, day, 'summary').first().catch(() => ({ cnt: 0 }));
+        if (Number(uRow?.cnt || 0) >= cfg.daily_limit) {
+          return json({ ok: false, error: 'Daily summary limit reached. Try again tomorrow.' }, 429);
+        }
+        const body = await request.json().catch(() => ({}));
+        const title = String(body?.title || '').trim().slice(0, 240);
+        const text = String(body?.body || '').trim().slice(0, 8000);
+        if (text.length < 40) return json({ ok: false, error: 'Article text is too short to summarize.' }, 400);
+
+        const activeKeys = discoverAiKeys(env).filter((k) => !cfg.disabled_keys.includes(k.name));
+        if (!activeKeys.length) {
+          return json({ ok: false, error: 'Summary is not available right now.' }, 503);
+        }
+        const ordered = [...activeKeys].sort((a, b) => {
+          const ia = cfg.priority.indexOf(a.provider);
+          const ib = cfg.priority.indexOf(b.provider);
+          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        });
+        const promptText = `Title: ${title}\n\nArticle:\n${text}\n\nProvide a crisp summary in 3-5 short bullet points followed by 2-3 Key Words.`;
+        let lastErr = '';
+        for (const k of ordered) {
+          const model = resolveModelForProvider(k.provider, cfg, env);
+          try {
+            const summary = await callAiProvider(k, model, promptText);
+            await env.DB.prepare(
+              'INSERT INTO ai_usage (user_id, day, feature, provider, model, key_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            ).bind(userId, day, 'summary', k.provider, model, k.name, nowIso()).run().catch(() => {});
+            await saveAiSettings(env, { ...cfg, last_status: `${k.provider}/${model}`, last_error: '', last_used_at: nowIso() }).catch(() => {});
+            return json({ ok: true, summary });
+          } catch (err) {
+            lastErr = `${k.name}: ${String(err?.message || err)}`;
+          }
+        }
+        await saveAiSettings(env, { ...cfg, last_error: lastErr.slice(0, 240) }).catch(() => {});
+        return json({ ok: false, error: 'Summary is not available right now. Please try again later.' }, 502);
+      }
+
       // ── Health ──────────────────────────────────────────────────────────
       if (path === '/' || path === '/v1/health') {
         const counts = await getCounts(env);
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '2.0.0-d1',
+          version: '2.1.0-d1',
           counts,
         }, 200, 15);
       }
@@ -1462,10 +1946,23 @@ export default {
         return json({ ok: true, r2_bound: true, count: objects.length, items: objects }, 200, 30);
       }
 
-      // Account Deletion endpoint (Play Store compliant)
+      // Account Deletion endpoint (password-verified when password supplied)
       if (path === '/v1/me' && request.method === 'DELETE') {
         const session = await getSessionUser(request, env);
         if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const body = await request.json().catch(() => ({}));
+        const suppliedPw = String(body?.password || '');
+        const uRow = await env.DB.prepare(
+          'SELECT password_hash, salt FROM users WHERE id = ? LIMIT 1'
+        ).bind(session.user.id).first();
+        if (uRow && uRow.password_hash && suppliedPw) {
+          const computed = await hashPassword(suppliedPw, uRow.salt);
+          if (!timingSafeEqual(computed, uRow.password_hash)) {
+            return json({ ok: false, error: 'Incorrect password.' }, 403);
+          }
+        } else if (uRow && uRow.password_hash && !suppliedPw) {
+          return json({ ok: false, error: 'Password is required to delete your account.' }, 400);
+        }
         await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(session.user.id).run();
         await env.DB.prepare('DELETE FROM user_actions WHERE user_id = ?').bind(session.user.id).run();
         await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(session.user.id).run();

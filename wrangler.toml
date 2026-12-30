@@ -1,6 +1,7 @@
 name = "eduapi-uzarticle"
 main = "src/worker.js"
 compatibility_date = "2026-01-01"
+keep_vars = true
 
 routes = [
   { pattern = "eduapi.uzarticle.online", custom_domain = true }
