@@ -2408,11 +2408,67 @@ export default {
         return json({ ok: true, active: true });
       }
 
-      // ── 24/7 Edge Chat ──────────────────────────────────────────────────
+      // ── 24/7 Edge Chat & 1:1 Direct Messages ────────────────────────────
+      const makeDmRoomId = (a, b) => {
+        const pair = [String(a).toLowerCase(), String(b).toLowerCase()].sort();
+        return `dm_${pair[0]}--${pair[1]}`;
+      };
+      const parseDmParticipants = (roomId) => {
+        if (!roomId || !roomId.startsWith('dm_')) return null;
+        const body = roomId.slice(3);
+        const parts = body.split('--');
+        if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+        return parts;
+      };
+
+      if (path === '/v1/chats/dm' && request.method === 'POST') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const body = await request.json().catch(() => ({}));
+        const targetId = String(body?.user_id || '').trim();
+        const targetHandle = String(body?.username || '').trim().replace(/^@+/, '').toLowerCase();
+        let peer = null;
+        if (targetId) {
+          peer = await env.DB.prepare(
+            'SELECT id, name, username, avatar_url, bio, verified, created_at FROM users WHERE id = ?'
+          ).bind(targetId).first();
+        } else if (targetHandle) {
+          peer = await env.DB.prepare(
+            'SELECT id, name, username, avatar_url, bio, verified, created_at FROM users WHERE lower(username) = ?'
+          ).bind(targetHandle).first();
+        }
+        if (!peer) return json({ ok: false, error: 'User not found' }, 404);
+        if (peer.id === session.user.id) {
+          return json({ ok: false, error: 'You cannot start a direct message with yourself' }, 400);
+        }
+        const roomId = makeDmRoomId(session.user.id, peer.id);
+        const cntRow = await env.DB.prepare(
+          'SELECT COUNT(*) AS cnt FROM chat_messages WHERE room = ?'
+        ).bind(roomId).first();
+        const last = await env.DB.prepare(
+          'SELECT text, created_at FROM chat_messages WHERE room = ? ORDER BY created_at DESC LIMIT 1'
+        ).bind(roomId).first();
+        const cnt = Number(cntRow?.cnt || 0);
+        const lastAt = last?.created_at || '';
+        const room = {
+          id: roomId,
+          title: peer.name || (peer.username ? `@${peer.username}` : 'User'),
+          subtitle: peer.username ? `@${peer.username}` : 'Direct message',
+          type: 'dm',
+          count: cnt,
+          message_count: cnt,
+          last_message: last?.text || '',
+          last_at: lastAt,
+          last_time: lastAt,
+          peer: publicUser(peer),
+        };
+        return json({ ok: true, room });
+      }
+
       if (path === '/v1/chats' && request.method === 'GET') {
         const session = await getSessionUser(request, env);
         if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
-        const rooms = await Promise.all(
+        const defaultRooms = await Promise.all(
           DEFAULT_ROOMS.map(async (room) => {
             const cntRow = await env.DB.prepare(
               'SELECT COUNT(*) AS cnt FROM chat_messages WHERE room = ? AND owner_user_id = ?'
@@ -2420,15 +2476,59 @@ export default {
             const last = await env.DB.prepare(
               'SELECT text, created_at FROM chat_messages WHERE room = ? AND owner_user_id = ? ORDER BY created_at DESC LIMIT 1'
             ).bind(room.id, session.user.id).first();
+            const cnt = Number(cntRow?.cnt || 0);
+            const lastAt = last?.created_at || '';
             return {
               ...room,
-              message_count: Number(cntRow?.cnt || 0),
+              count: cnt,
+              message_count: cnt,
               last_message: last?.text || '',
-              last_at: last?.created_at || '',
+              last_at: lastAt,
+              last_time: lastAt,
             };
           })
         );
-        return json({ ok: true, rooms });
+
+        const uidLower = String(session.user.id).toLowerCase();
+        const { results: dmRows } = await env.DB.prepare(
+          `SELECT DISTINCT room FROM chat_messages
+           WHERE room LIKE 'dm_%' AND (lower(room) LIKE ? OR lower(room) LIKE ?)
+           LIMIT 50`
+        ).bind(`dm_${uidLower}--%`, `%--${uidLower}`).all();
+
+        const dmRooms = [];
+        for (const row of (dmRows || [])) {
+          const rid = String(row.room || '').toLowerCase();
+          const parts = parseDmParticipants(rid);
+          if (!parts || !parts.includes(uidLower)) continue;
+          const peerId = parts[0] === uidLower ? parts[1] : parts[0];
+          const peer = await env.DB.prepare(
+            'SELECT id, name, username, avatar_url, bio, verified, created_at FROM users WHERE lower(id) = ?'
+          ).bind(peerId).first();
+          if (!peer) continue;
+          const cntRow = await env.DB.prepare(
+            'SELECT COUNT(*) AS cnt FROM chat_messages WHERE room = ?'
+          ).bind(rid).first();
+          const last = await env.DB.prepare(
+            'SELECT text, created_at FROM chat_messages WHERE room = ? ORDER BY created_at DESC LIMIT 1'
+          ).bind(rid).first();
+          const cnt = Number(cntRow?.cnt || 0);
+          const lastAt = last?.created_at || '';
+          dmRooms.push({
+            id: rid,
+            title: peer.name || (peer.username ? `@${peer.username}` : 'User'),
+            subtitle: peer.username ? `@${peer.username}` : 'Direct message',
+            type: 'dm',
+            count: cnt,
+            message_count: cnt,
+            last_message: last?.text || '',
+            last_at: lastAt,
+            last_time: lastAt,
+            peer: publicUser(peer),
+          });
+        }
+        dmRooms.sort((a, b) => String(b.last_at || '').localeCompare(String(a.last_at || '')));
+        return json({ ok: true, rooms: [...dmRooms, ...defaultRooms] });
       }
 
       const chatMsgMatch = path.match(/^\/v1\/chats\/([a-z0-9_:-]+)\/messages$/i);
@@ -2436,16 +2536,34 @@ export default {
         const session = await getSessionUser(request, env);
         if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
         const roomId = chatMsgMatch[1].toLowerCase();
+        const dmParts = parseDmParticipants(roomId);
+        const isDm = dmParts !== null;
+        if (isDm && !dmParts.includes(String(session.user.id).toLowerCase())) {
+          return json({ ok: false, error: 'Forbidden' }, 403);
+        }
 
         if (request.method === 'GET') {
-          const { results } = await env.DB.prepare(
-            `SELECT id, room, sender_id, sender_name, text, created_at
-             FROM chat_messages
-             WHERE room = ? AND owner_user_id = ?
-             ORDER BY created_at ASC
-             LIMIT 200`
-          ).bind(roomId, session.user.id).all();
-          return json({ ok: true, room: roomId, messages: results || [] });
+          const stmt = isDm
+            ? env.DB.prepare(
+                `SELECT id, room, sender_id, sender_name, text, created_at
+                 FROM chat_messages
+                 WHERE room = ?
+                 ORDER BY created_at ASC
+                 LIMIT 200`
+              ).bind(roomId)
+            : env.DB.prepare(
+                `SELECT id, room, sender_id, sender_name, text, created_at
+                 FROM chat_messages
+                 WHERE room = ? AND owner_user_id = ?
+                 ORDER BY created_at ASC
+                 LIMIT 200`
+              ).bind(roomId, session.user.id);
+          const { results } = await stmt.all();
+          const messages = (results || []).map((m) => ({
+            ...m,
+            is_mine: String(m.sender_id || '').toLowerCase() === String(session.user.id).toLowerCase(),
+          }));
+          return json({ ok: true, room: roomId, messages });
         }
 
         if (request.method === 'POST') {
@@ -2457,30 +2575,35 @@ export default {
             room: roomId,
             sender_id: session.user.id,
             sender_name: session.user.name,
+            is_mine: true,
             text,
             created_at: nowIso(),
           };
+          const ownerKey = isDm ? roomId : session.user.id;
           await env.DB.prepare(
             `INSERT INTO chat_messages (id, room, owner_user_id, sender_id, sender_name, text, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)`
-          ).bind(msg.id, roomId, session.user.id, msg.sender_id, msg.sender_name, msg.text, msg.created_at).run();
+          ).bind(msg.id, roomId, ownerKey, msg.sender_id, msg.sender_name, msg.text, msg.created_at).run();
 
           let replyMsg = null;
-          const replyText = await generateBotReply(env, roomId, text);
-          if (replyText) {
-            const roomMeta = DEFAULT_ROOMS.find((r) => r.id === roomId);
-            replyMsg = {
-              id: `msg_${randomHex(8)}`,
-              room: roomId,
-              sender_id: `bot_${roomId}`,
-              sender_name: roomMeta?.title || 'Article Assistant',
-              text: replyText,
-              created_at: nowIso(),
-            };
-            await env.DB.prepare(
-              `INSERT INTO chat_messages (id, room, owner_user_id, sender_id, sender_name, text, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`
-            ).bind(replyMsg.id, roomId, session.user.id, replyMsg.sender_id, replyMsg.sender_name, replyMsg.text, replyMsg.created_at).run();
+          if (!isDm) {
+            const replyText = await generateBotReply(env, roomId, text);
+            if (replyText) {
+              const roomMeta = DEFAULT_ROOMS.find((r) => r.id === roomId);
+              replyMsg = {
+                id: `msg_${randomHex(8)}`,
+                room: roomId,
+                sender_id: `bot_${roomId}`,
+                sender_name: roomMeta?.title || 'Article Assistant',
+                is_mine: false,
+                text: replyText,
+                created_at: nowIso(),
+              };
+              await env.DB.prepare(
+                `INSERT INTO chat_messages (id, room, owner_user_id, sender_id, sender_name, text, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`
+              ).bind(replyMsg.id, roomId, session.user.id, replyMsg.sender_id, replyMsg.sender_name, replyMsg.text, replyMsg.created_at).run();
+            }
           }
           return json({ ok: true, message: msg, reply: replyMsg }, 201);
         }
@@ -2505,13 +2628,15 @@ export default {
         let messages = [];
         const session = await getSessionUser(request, env);
         if (session) {
+          const uidLower = String(session.user.id).toLowerCase();
           const { results: mRows } = await env.DB.prepare(
             `SELECT id, room, sender_name, text, created_at
              FROM chat_messages
-             WHERE owner_user_id = ? AND lower(text) LIKE ?
+             WHERE (owner_user_id = ? OR (room LIKE 'dm_%' AND (lower(room) LIKE ? OR lower(room) LIKE ?)))
+               AND lower(text) LIKE ?
              ORDER BY created_at DESC
              LIMIT 15`
-          ).bind(session.user.id, like).all();
+          ).bind(session.user.id, `dm_${uidLower}--%`, `%--${uidLower}`, like).all();
           messages = mRows || [];
         }
 
