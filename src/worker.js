@@ -834,8 +834,11 @@ function renderModels(){
   if(!providers.length){box.innerHTML='<p class="muted">No ai_* secrets detected yet.</p>';return;}
   box.innerHTML=providers.map(p=>{
     const val=(STATE.models&&STATE.models[p])||STATE.resolved_models[p]||'';
-    return '<div style="margin-bottom:12px"><div class="row"><span class="badge">'+esc(p)+'</span><button class="sec" onclick="loadLiveModels(\''+esc(p)+'\')">Load Live Models</button></div><input id="mod_'+esc(p)+'" list="list_'+esc(p)+'" value="'+esc(val)+'" placeholder="Model ID"/><datalist id="list_'+esc(p)+'"></datalist></div>';
+    return '<div style="margin-bottom:12px"><div class="row"><span class="badge">'+esc(p)+'</span><button class="sec" data-load-models="'+esc(p)+'">Load Live Models</button></div><input id="mod_'+esc(p)+'" list="list_'+esc(p)+'" value="'+esc(val)+'" placeholder="Model ID"/><datalist id="list_'+esc(p)+'"></datalist></div>';
   }).join('');
+  box.querySelectorAll('[data-load-models]').forEach(btn=>{
+    btn.addEventListener('click',()=>loadLiveModels(btn.getAttribute('data-load-models')));
+  });
 }
 
 async function loadLiveModels(p){
@@ -855,8 +858,14 @@ function renderKeys(){
   if(!STATE.keys.length){box.innerHTML='<p class="muted">Add secrets like ai_groq_main in Cloudflare Worker Settings.</p>';return;}
   box.innerHTML=STATE.keys.map(k=>{
     const off=STATE.disabled_keys.includes(k.name);
-    return '<div class="key-item"><div><strong>'+esc(k.name)+'</strong> <span class="badge">'+esc(k.provider)+'</span></div><div class="row"><label class="muted"><input type="checkbox" '+(off?'':'checked')+' onchange="toggleKey(\''+esc(k.name)+'\',this.checked)" style="width:auto;margin:0 4px 0 0"/>Active</label><button class="sec" onclick="testKey(\''+esc(k.name)+'\',\''+esc(k.provider)+'\')">Test</button></div></div>';
+    return '<div class="key-item"><div><strong>'+esc(k.name)+'</strong> <span class="badge">'+esc(k.provider)+'</span></div><div class="row"><label class="muted"><input type="checkbox" data-toggle-key="'+esc(k.name)+'" '+(off?'':'checked')+' style="width:auto;margin:0 4px 0 0"/>Active</label><button class="sec" data-test-key="'+esc(k.name)+'" data-test-prov="'+esc(k.provider)+'">Test</button></div></div>';
   }).join('');
+  box.querySelectorAll('[data-toggle-key]').forEach(el=>{
+    el.addEventListener('change',()=>toggleKey(el.getAttribute('data-toggle-key'),el.checked));
+  });
+  box.querySelectorAll('[data-test-key]').forEach(btn=>{
+    btn.addEventListener('click',()=>testKey(btn.getAttribute('data-test-key'),btn.getAttribute('data-test-prov')));
+  });
 }
 
 function toggleKey(name,on){
