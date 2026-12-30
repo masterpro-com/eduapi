@@ -600,6 +600,16 @@ const AI_PROVIDERS = {
 
 const DEFAULT_SYSTEM_PROMPT = 'You summarize English learning articles concisely in clear bullet points (3-5 short bullets plus 2-3 key vocabulary words). Do not mention models, providers, or APIs.';
 
+const DEFAULT_PLATFORM_KNOWLEDGE = `About Article Edu:
+- Article Edu is a standalone English & IELTS learning mobile app.
+- Reading: B1-C1 articles with reading time, word count, A-/A+ text size, inline word/phrase highlighting (yellow, blue, green), progress bar, and AI Summary / Ask AI.
+- Media (Audio & Video): Lessons play inside the app with offline subtitles/transcripts; users can tap any subtitle line to jump to that timestamp or ask AI to explain it.
+- Speaking Practice: Built-in offline speaking practice for IELTS Part 1-3 with live transcript, word count, and WPM.
+- Learn Hub: Grammar, Listening, Vocabulary flashcards, and PDF Library.
+- Saved & Offline: Bookmarks, saved articles, and highlights sync to the user's account.
+- Security & Devices: View active devices, terminate other sessions, enable app lock, or permanently delete account inside the app via a 3-step check (puzzle, password, confirmation).
+- Never mention internal server names, databases, providers, APIs, or model names.`;
+
 function bufToB64(buf) {
   let s = '';
   const bytes = new Uint8Array(buf);
@@ -734,6 +744,7 @@ async function loadAiSettings(env) {
     max_tokens: Math.max(64, Math.min(2048, Number(parsed.max_tokens || 320))),
     timeout_sec: Math.max(5, Math.min(60, Number(parsed.timeout_sec || 25))),
     system_prompt: String(parsed.system_prompt || DEFAULT_SYSTEM_PROMPT),
+    platform_knowledge: String(parsed.platform_knowledge || DEFAULT_PLATFORM_KNOWLEDGE),
     models: parsed.models && typeof parsed.models === 'object' ? parsed.models : {},
     disabled_keys: Array.isArray(parsed.disabled_keys) ? parsed.disabled_keys.map(String) : [],
     priority: Array.isArray(parsed.priority) && parsed.priority.length ? parsed.priority.map(String) : ['groq', 'gemini', 'openai', 'openrouter', 'together', 'deepseek', 'custom'],
@@ -984,6 +995,10 @@ function buildHiddenAiAdminHtml() {
         <label class="muted">System Prompt (AI Summary instructions)</label>
         <textarea id="sysPromptInput"></textarea>
       </div>
+      <div style="margin-top:8px">
+        <label class="muted">Platform Knowledge (what AI knows about Article Edu)</label>
+        <textarea id="knowledgeInput" style="min-height:110px"></textarea>
+      </div>
       <div class="row" style="margin-top:12px">
         <button id="saveBtn">Save All Settings</button>
         <span id="saveMsg" class="msg"></span>
@@ -1071,6 +1086,7 @@ async function loadSettings(){
   document.getElementById('maxTokInput').value=d.max_tokens||320;
   document.getElementById('timeoutInput').value=d.timeout_sec||25;
   document.getElementById('sysPromptInput').value=d.system_prompt||'';
+  document.getElementById('knowledgeInput').value=d.platform_knowledge||'';
   renderKeys();
   renderModels();
   renderPriority();
@@ -1216,6 +1232,7 @@ async function saveSettings(){
     max_tokens:Number(document.getElementById('maxTokInput').value)||320,
     timeout_sec:Number(document.getElementById('timeoutInput').value)||25,
     system_prompt:document.getElementById('sysPromptInput').value.trim(),
+    platform_knowledge:document.getElementById('knowledgeInput').value.trim(),
     models,
     priority:STATE.priority,
     disabled_keys:STATE.disabled_keys||[],
@@ -1294,6 +1311,7 @@ export default {
           max_tokens: body.max_tokens !== undefined ? Math.max(64, Math.min(2048, Number(body.max_tokens) || 320)) : prev.max_tokens,
           timeout_sec: body.timeout_sec !== undefined ? Math.max(5, Math.min(60, Number(body.timeout_sec) || 25)) : prev.timeout_sec,
           system_prompt: body.system_prompt ? String(body.system_prompt).slice(0, 1200) : prev.system_prompt,
+          platform_knowledge: body.platform_knowledge !== undefined ? String(body.platform_knowledge).slice(0, 4000) : prev.platform_knowledge,
           models: body.models && typeof body.models === 'object' ? body.models : prev.models,
           priority: Array.isArray(body.priority) && body.priority.length ? body.priority.map(String) : prev.priority,
           disabled_keys: Array.isArray(body.disabled_keys) ? body.disabled_keys.map(String) : prev.disabled_keys,
@@ -1373,6 +1391,71 @@ export default {
         }
       }
 
+      // ── Universal AI Explain / Summary Endpoint (all app blocks + subtitles) ─
+      if (path === '/v1/ai/explain' && request.method === 'POST') {
+        const cfg = await loadAiSettings(env);
+        if (!cfg.summary_enabled) return json({ ok: false, error: 'AI assistant is currently paused.' }, 503);
+        const session = await getSessionUser(request, env);
+        const userId = session ? session.user.id : (request.headers.get('CF-Connecting-IP') || 'anon');
+        const day = nowIso().slice(0, 10);
+        const uRow = await env.DB.prepare(
+          'SELECT COUNT(*) AS cnt FROM ai_usage WHERE user_id = ? AND day = ?'
+        ).bind(userId, day).first().catch(() => ({ cnt: 0 }));
+        if (Number(uRow?.cnt || 0) >= cfg.daily_limit) {
+          return json({ ok: false, error: 'Daily limit reached. Please try again tomorrow.' }, 429);
+        }
+        const body = await request.json().catch(() => ({}));
+        const blockType = String(body?.block_type || 'content').trim().slice(0, 40);
+        const title = String(body?.title || '').trim().slice(0, 240);
+        const selectedText = String(body?.selected_text || '').trim().slice(0, 2000);
+        const content = String(body?.content || '').trim().slice(0, 6000);
+        const subtitleText = String(body?.subtitle_text || '').trim().slice(0, 4000);
+        const userNote = String(body?.user_note || '').trim().slice(0, 800);
+        if (!selectedText && !content && !subtitleText && !title) {
+          return json({ ok: false, error: 'Nothing selected to explain.' }, 400);
+        }
+        const allKeys = await loadAllAiKeys(env, true);
+        const activeKeys = allKeys.filter((k) => k.value && k.enabled !== false && !cfg.disabled_keys.includes(k.name));
+        if (!activeKeys.length) return json({ ok: false, error: 'AI explanation is not available right now.' }, 503);
+        const ordered = [...activeKeys].sort((a, b) => {
+          const ia = cfg.priority.indexOf(a.provider);
+          const ib = cfg.priority.indexOf(b.provider);
+          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        });
+        const parts = [
+          `Platform Context:\n${cfg.platform_knowledge || DEFAULT_PLATFORM_KNOWLEDGE}`,
+          `Block Type: ${blockType}`,
+        ];
+        if (title) parts.push(`Title: ${title}`);
+        if (selectedText) parts.push(`Selected Text:\n${selectedText}`);
+        if (content) parts.push(`Full Content Context:\n${content}`);
+        if (subtitleText) parts.push(`Subtitles / Transcript:\n${subtitleText}`);
+        if (userNote) parts.push(`User Note / Question:\n${userNote}`);
+        parts.push(
+          userNote
+            ? 'Explain clearly and concisely, directly answering the user note using the selected text, context, and platform info. Do not mention models, APIs, or servers.'
+            : 'Give a crisp, easy-to-read summary (3-5 short bullets plus 2-3 key words if helpful). Do not mention models, APIs, or servers.'
+        );
+        const promptText = parts.join('\n\n');
+        let lastErr = '';
+        for (const k of ordered) {
+          const model = resolveModelForProvider(k.provider, cfg, env);
+          if (!model) continue;
+          try {
+            const answer = await callAiProvider(k, model, promptText, cfg);
+            await env.DB.prepare(
+              'INSERT INTO ai_usage (user_id, day, feature, provider, model, key_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            ).bind(userId, day, 'explain', k.provider, model, k.name, nowIso()).run().catch(() => {});
+            await saveAiSettings(env, { ...cfg, last_status: `${k.provider}/${model}`, last_error: '', last_used_at: nowIso() }).catch(() => {});
+            return json({ ok: true, answer, summary: answer });
+          } catch (err) {
+            lastErr = `${k.name}: ${String(err?.message || err)}`;
+          }
+        }
+        await saveAiSettings(env, { ...cfg, last_error: lastErr.slice(0, 240) }).catch(() => {});
+        return json({ ok: false, error: 'AI explanation is not available right now. Please try again later.' }, 502);
+      }
+
       // ── Public AI Summary Endpoint (zero provider/model/key leakage) ──────
       if (path === '/v1/ai/summarize' && request.method === 'POST') {
         const cfg = await loadAiSettings(env);
@@ -1425,7 +1508,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '2.1.0-d1',
+          version: '2.2.0-d1',
           counts,
         }, 200, 15);
       }
