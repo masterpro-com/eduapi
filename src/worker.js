@@ -1009,6 +1009,40 @@ export default {
       }
 
       // ── Authenticated Profile (/v1/me) ──────────────────────────────────
+      // ── Avatar Upload & Public Serving (R2 MEDIA_R2) ──────────────────
+      const avatarGetMatch = path.match(/^\/v1\/avatar\/([a-zA-Z0-9._-]+)$/);
+      if (avatarGetMatch && request.method === 'GET') {
+        if (!env.MEDIA_R2) return json({ ok: false, error: 'Storage unavailable' }, 503);
+        const key = `avatars/${avatarGetMatch[1]}`;
+        const obj = await env.MEDIA_R2.get(key);
+        if (!obj) return new Response('Not found', { status: 404 });
+        const headers = new Headers();
+        obj.writeHttpMetadata(headers);
+        if (!headers.get('Content-Type')) headers.set('Content-Type', 'image/jpeg');
+        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+        headers.set('Access-Control-Allow-Origin', '*');
+        return new Response(obj.body, { status: 200, headers });
+      }
+
+      if (path === '/v1/me/avatar' && request.method === 'POST') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        if (!env.MEDIA_R2) return json({ ok: false, error: 'Storage unavailable' }, 503);
+        const ct = String(request.headers.get('Content-Type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+        const allowed = { 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+        const ext = allowed[ct] || 'jpg';
+        const buf = await request.arrayBuffer();
+        if (!buf || buf.byteLength < 64) return json({ ok: false, error: 'Empty image' }, 400);
+        if (buf.byteLength > 3 * 1024 * 1024) return json({ ok: false, error: 'Image must be under 3 MB' }, 413);
+        const filename = `${session.user.id}_${Date.now()}.${ext}`;
+        const key = `avatars/${filename}`;
+        await env.MEDIA_R2.put(key, buf, { httpMetadata: { contentType: allowed[ct] ? ct : 'image/jpeg' } });
+        const avatarUrl = `https://eduapi.uzarticle.online/v1/avatar/${filename}`;
+        await env.DB.prepare('UPDATE users SET avatar_url = ?, updated_at = ? WHERE id = ?')
+          .bind(avatarUrl, nowIso(), session.user.id).run();
+        return json({ ok: true, avatar_url: avatarUrl });
+      }
+
       if (path === '/v1/me') {
         const session = await getSessionUser(request, env);
         if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
@@ -1024,7 +1058,10 @@ export default {
           const username = body?.username !== undefined ? normalizeUsername(body.username) : session.user.username;
           const bio = body?.bio !== undefined ? String(body.bio).trim().slice(0, 300) : session.user.bio;
           const phone = body?.phone !== undefined ? String(body.phone).trim().slice(0, 32) : session.user.phone;
-          const avatarUrl = body?.avatar_url !== undefined ? sanitizeAvatarUrl(body.avatar_url) : session.user.avatar_url;
+          const incomingAv = body?.avatar_url !== undefined ? String(body.avatar_url).trim() : null;
+          const avatarUrl = (incomingAv !== null && (incomingAv === '' || incomingAv.startsWith('http://') || incomingAv.startsWith('https://')))
+            ? sanitizeAvatarUrl(incomingAv)
+            : session.user.avatar_url;
 
           if (!name) return json({ ok: false, error: 'Name cannot be empty' }, 400);
           if (username && !isValidUsername(username)) {
