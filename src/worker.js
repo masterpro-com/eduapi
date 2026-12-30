@@ -651,6 +651,29 @@ async function decryptSecret(env, enc) {
   return new TextDecoder().decode(pt);
 }
 
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text || '')));
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function getAiCache(env, key) {
+  await ensureAiTables(env);
+  const row = await env.DB.prepare('SELECT answer, hits FROM ai_cache WHERE cache_key = ? LIMIT 1').bind(key).first().catch(() => null);
+  if (!row || !row.answer) return null;
+  await env.DB.prepare('UPDATE ai_cache SET hits = hits + 1, updated_at = ? WHERE cache_key = ?').bind(nowIso(), key).run().catch(() => {});
+  return String(row.answer);
+}
+
+async function setAiCache(env, key, blockType, answer) {
+  await ensureAiTables(env);
+  const ts = nowIso();
+  await env.DB.prepare(
+    `INSERT INTO ai_cache (cache_key, block_type, answer, hits, created_at, updated_at)
+     VALUES (?, ?, ?, 0, ?, ?)
+     ON CONFLICT(cache_key) DO UPDATE SET answer = excluded.answer, updated_at = excluded.updated_at`
+  ).bind(key, String(blockType || ''), String(answer || ''), ts, ts).run().catch(() => {});
+}
+
 function maskKey(val) {
   const s = String(val || '').trim();
   if (s.length <= 6) return '••••••';
@@ -691,6 +714,16 @@ async function ensureAiTables(env) {
       enc_value TEXT NOT NULL,
       enabled INTEGER DEFAULT 1,
       created_at TEXT NOT NULL
+    )`
+  ).run();
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS ai_cache (
+      cache_key TEXT PRIMARY KEY,
+      block_type TEXT DEFAULT '',
+      answer TEXT NOT NULL,
+      hits INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     )`
   ).run();
   await env.DB.prepare(
@@ -739,6 +772,7 @@ async function loadAiSettings(env) {
   const parsed = row ? JSON.parse(row.value_json) : {};
   return {
     summary_enabled: parsed.summary_enabled !== false,
+    cache_enabled: parsed.cache_enabled !== false,
     daily_limit: Math.max(1, Math.min(500, Number(parsed.daily_limit || 20))),
     temperature: Math.max(0, Math.min(1.5, Number(parsed.temperature ?? 0.3))),
     max_tokens: Math.max(64, Math.min(2048, Number(parsed.max_tokens || 320))),
@@ -973,6 +1007,14 @@ function buildHiddenAiAdminHtml() {
         <span>AI Summary enabled</span>
         <input id="sumEnabled" type="checkbox" style="width:auto;margin:0"/>
       </label>
+      <label class="row" style="margin-bottom:10px">
+        <span>Smart Summary Cache enabled (saves tokens)</span>
+        <input id="cacheEnabled" type="checkbox" style="width:auto;margin:0"/>
+      </label>
+      <div class="row" style="margin-bottom:10px">
+        <span class="muted" id="cacheStatLine">Cache: 0 items · 0 hits saved</span>
+        <button id="clearCacheBtn" class="sec sm">Clear Cache</button>
+      </div>
       <div class="grid3">
         <div>
           <label class="muted">Daily Limit / User</label>
@@ -1006,6 +1048,50 @@ function buildHiddenAiAdminHtml() {
     </div>
 
     <div class="card">
+      <h2>AI Content Studio (Draft &amp; Publish)</h2>
+      <div class="grid2">
+        <div>
+          <label class="muted">Section</label>
+          <select id="genType">
+            <option value="articles">Reading Article</option>
+            <option value="grammar">Grammar Lesson</option>
+            <option value="listening">Listening Script</option>
+          </select>
+        </div>
+        <div>
+          <label class="muted">CEFR Level</label>
+          <select id="genLevel">
+            <option>A2</option><option>B1</option><option selected>B2</option><option>C1</option><option>C2</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:6px">
+        <label class="muted">Topic</label>
+        <input id="genTopic" placeholder="e.g. How sleep improves memory"/>
+      </div>
+      <div style="margin-top:6px">
+        <label class="muted">Extra instructions (optional)</label>
+        <input id="genNotes" placeholder="e.g. Include academic vocabulary"/>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="genBtn">Generate Draft</button>
+        <span id="genMsg" class="msg"></span>
+      </div>
+      <div id="draftBox" class="hidden" style="margin-top:12px">
+        <label class="muted">Title</label>
+        <input id="drTitle"/>
+        <label class="muted" style="display:block;margin-top:6px">Excerpt</label>
+        <input id="drExcerpt"/>
+        <label class="muted" style="display:block;margin-top:6px">Body</label>
+        <textarea id="drBody" style="min-height:150px"></textarea>
+        <div class="row" style="margin-top:8px">
+          <button id="pubBtn">Publish to App</button>
+          <span id="pubMsg" class="msg"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
       <h2>Live Summary Test</h2>
       <p class="muted">Test exactly what users see in the app when double-tapping AI Summary.</p>
       <textarea id="testSample">Regular reading builds vocabulary naturally because you see words inside real context instead of isolated lists. Spending fifteen minutes daily on articles matched to your level improves speed, grammar intuition, and confidence for exams.</textarea>
@@ -1030,6 +1116,9 @@ document.getElementById('saveBtn').addEventListener('click', saveSettings);
 document.getElementById('addKeyBtn').addEventListener('click', addPanelKey);
 document.getElementById('clearErrBtn').addEventListener('click', clearLastError);
 document.getElementById('runTestBtn').addEventListener('click', runTestSummary);
+document.getElementById('clearCacheBtn').addEventListener('click', clearAiCache);
+document.getElementById('genBtn').addEventListener('click', generateDraft);
+document.getElementById('pubBtn').addEventListener('click', publishDraft);
 document.getElementById('newKeyProv').addEventListener('change', ()=>{
   const isCustom = document.getElementById('newKeyProv').value === 'custom';
   document.getElementById('customUrlWrap').classList.toggle('hidden', !isCustom);
@@ -1081,6 +1170,8 @@ async function loadSettings(){
     errBox.classList.add('hidden');
   }
   document.getElementById('sumEnabled').checked=!!d.summary_enabled;
+  document.getElementById('cacheEnabled').checked=d.cache_enabled!==false;
+  document.getElementById('cacheStatLine').textContent='Cache: '+(d.cache_items||0)+' items · '+(d.cache_hits||0)+' hits saved';
   document.getElementById('dailyLimit').value=d.daily_limit||20;
   document.getElementById('tempInput').value=d.temperature??0.3;
   document.getElementById('maxTokInput').value=d.max_tokens||320;
@@ -1227,6 +1318,7 @@ async function saveSettings(){
   });
   const payload={
     summary_enabled:document.getElementById('sumEnabled').checked,
+    cache_enabled:document.getElementById('cacheEnabled').checked,
     daily_limit:Number(document.getElementById('dailyLimit').value)||20,
     temperature:Number(document.getElementById('tempInput').value),
     max_tokens:Number(document.getElementById('maxTokInput').value)||320,
@@ -1242,6 +1334,43 @@ async function saveSettings(){
   const d=await r.json();
   if(r.ok){msg.className='msg ok';msg.textContent='All settings saved!';await loadSettings();}
   else{msg.className='msg bad';msg.textContent=d.error||'Save failed';}
+}
+
+let CURRENT_DRAFT = null;
+let CURRENT_COL = 'articles';
+
+async function clearAiCache(){
+  const r=await fetch('/v1/admin/ai/cache/clear',{method:'POST',headers:{'X-Admin-Token':ADM_TOKEN}});
+  if(r.ok){document.getElementById('saveMsg').textContent='Cache cleared!';await loadSettings();}
+}
+
+async function generateDraft(){
+  const btn=document.getElementById('genBtn');
+  const msg=document.getElementById('genMsg');
+  msg.className='msg muted'; msg.textContent='Generating...'; btn.disabled=true;
+  try{
+    const r=await fetch('/v1/admin/ai/generate',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':ADM_TOKEN},body:JSON.stringify({type:document.getElementById('genType').value,level:document.getElementById('genLevel').value,topic:document.getElementById('genTopic').value.trim(),notes:document.getElementById('genNotes').value.trim()})});
+    const d=await r.json();
+    if(!r.ok||!d.draft) throw new Error(d.error||'Failed');
+    CURRENT_DRAFT=d.draft; CURRENT_COL=d.collection||'articles';
+    document.getElementById('drTitle').value=d.draft.title||'';
+    document.getElementById('drExcerpt').value=d.draft.excerpt||'';
+    document.getElementById('drBody').value=d.draft.body||'';
+    document.getElementById('draftBox').classList.remove('hidden');
+    msg.className='msg ok'; msg.textContent='Draft ready!';
+  }catch(e){msg.className='msg bad';msg.textContent=e.message;}finally{btn.disabled=false;}
+}
+
+async function publishDraft(){
+  const msg=document.getElementById('pubMsg');
+  if(!CURRENT_DRAFT) return;
+  CURRENT_DRAFT.title=document.getElementById('drTitle').value.trim();
+  CURRENT_DRAFT.excerpt=document.getElementById('drExcerpt').value.trim();
+  CURRENT_DRAFT.body=document.getElementById('drBody').value.trim();
+  const r=await fetch('/v1/admin/ai/publish',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':ADM_TOKEN},body:JSON.stringify({collection:CURRENT_COL,draft:CURRENT_DRAFT})});
+  const d=await r.json();
+  if(r.ok){msg.className='msg ok';msg.textContent='Published ('+d.collection+'/'+d.id+')!';}
+  else{msg.className='msg bad';msg.textContent=d.error||'Publish failed';}
 }
 </script>
 </body>
@@ -1283,12 +1412,15 @@ export default {
         const day = nowIso().slice(0, 10);
         const todayRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM ai_usage WHERE day = ?').bind(day).first().catch(() => ({ cnt: 0 }));
         const totalRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM ai_usage').first().catch(() => ({ cnt: 0 }));
+        const cacheRow = await env.DB.prepare('SELECT COUNT(*) AS items, COALESCE(SUM(hits), 0) AS hits FROM ai_cache').first().catch(() => ({ items: 0, hits: 0 }));
         return json({
           ok: true,
           ...cfg,
           resolved_models: resolved,
           today_count: Number(todayRow?.cnt || 0),
           total_count: Number(totalRow?.cnt || 0),
+          cache_items: Number(cacheRow?.items || 0),
+          cache_hits: Number(cacheRow?.hits || 0),
           keys: keys.map((k) => ({ id: k.id || '', name: k.name, provider: k.provider, source: k.source, masked: k.masked, enabled: k.enabled !== false, base_url: k.base_url || '' })),
         });
       }
@@ -1306,6 +1438,7 @@ export default {
         const next = {
           ...prev,
           summary_enabled: body.summary_enabled !== undefined ? Boolean(body.summary_enabled) : prev.summary_enabled,
+          cache_enabled: body.cache_enabled !== undefined ? Boolean(body.cache_enabled) : prev.cache_enabled,
           daily_limit: body.daily_limit !== undefined ? Math.max(1, Math.min(500, Number(body.daily_limit) || 20)) : prev.daily_limit,
           temperature: body.temperature !== undefined && !Number.isNaN(Number(body.temperature)) ? Math.max(0, Math.min(1.5, Number(body.temperature))) : prev.temperature,
           max_tokens: body.max_tokens !== undefined ? Math.max(64, Math.min(2048, Number(body.max_tokens) || 320)) : prev.max_tokens,
@@ -1349,6 +1482,92 @@ export default {
         await ensureAiTables(env);
         await env.DB.prepare('DELETE FROM ai_keys WHERE id = ?').bind(id).run();
         return json({ ok: true, deleted: true });
+      }
+
+      if (path === '/v1/admin/ai/cache/clear' && request.method === 'POST') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        await ensureAiTables(env);
+        await env.DB.prepare('DELETE FROM ai_cache').run();
+        return json({ ok: true, cleared: true });
+      }
+
+      if (path === '/v1/admin/ai/generate' && request.method === 'POST') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        const body = await request.json().catch(() => ({}));
+        const contentType = String(body?.type || 'articles').trim().toLowerCase();
+        const level = String(body?.level || 'B2').trim().toUpperCase();
+        const topic = String(body?.topic || '').trim().slice(0, 200);
+        const extra = String(body?.notes || '').trim().slice(0, 500);
+        if (!topic) return json({ ok: false, error: 'Topic is required' }, 400);
+        const validCols = new Set(['articles', 'grammar', 'listening']);
+        const collection = validCols.has(contentType) ? contentType : 'articles';
+        const cfg = await loadAiSettings(env);
+        const allKeys = await loadAllAiKeys(env, true);
+        const activeKeys = allKeys.filter((k) => k.value && k.enabled !== false && !cfg.disabled_keys.includes(k.name));
+        if (!activeKeys.length) return json({ ok: false, error: 'No active AI keys configured' }, 503);
+        const ordered = [...activeKeys].sort((a, b) => {
+          const ia = cfg.priority.indexOf(a.provider);
+          const ib = cfg.priority.indexOf(b.provider);
+          return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        });
+        const prompt = collection === 'articles'
+          ? `Write a ${level}-level English learning article about "${topic}". ${extra}\nRespond with STRICT JSON only: {"title":"...","slug":"kebab-case","level":"${level}","category":"Reading","excerpt":"1-2 sentences","body":"3-5 well-structured paragraphs separated by blank lines"}`
+          : collection === 'grammar'
+          ? `Create a ${level}-level English grammar lesson about "${topic}". ${extra}\nRespond with STRICT JSON only: {"title":"...","slug":"kebab-case","level":"${level}","category":"Grammar","excerpt":"1 sentence rule summary","body":"Clear explanation, 4-5 examples, and 3 quick practice questions with answers"}`
+          : `Create a ${level}-level English listening script about "${topic}". ${extra}\nRespond with STRICT JSON only: {"title":"...","slug":"kebab-case","level":"${level}","category":"Listening","excerpt":"1 sentence overview","body":"Dialogue/script + 3 comprehension questions with answers"}`;
+        const genCfg = { ...cfg, max_tokens: Math.max(800, Number(cfg.max_tokens || 320)), temperature: 0.5, system_prompt: 'You create high-quality CEFR-calibrated English learning content. Output ONLY valid JSON with no markdown fences.' };
+        let lastErr = '';
+        for (const k of ordered) {
+          const model = resolveModelForProvider(k.provider, cfg, env);
+          if (!model) continue;
+          try {
+            const raw = await callAiProvider(k, model, prompt, genCfg);
+            const cleaned = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/, '').trim();
+            const m = cleaned.match(/\{[\s\S]*\}/);
+            const parsed = JSON.parse(m ? m[0] : cleaned);
+            const slug = String(parsed.slug || topic.toLowerCase().replace(/[^a-z0-9]+/g, '-')).replace(/^-|-$/g, '').slice(0, 64);
+            return json({
+              ok: true,
+              collection,
+              draft: {
+                id: `${collection.slice(0, 3)}_${Date.now()}`,
+                title: String(parsed.title || topic),
+                slug: slug || `item-${Date.now()}`,
+                level: String(parsed.level || level),
+                category: String(parsed.category || collection),
+                excerpt: String(parsed.excerpt || ''),
+                body: String(parsed.body || ''),
+                created_at: nowIso().slice(0, 10),
+              },
+            });
+          } catch (err) {
+            lastErr = `${k.name}: ${String(err?.message || err)}`;
+          }
+        }
+        return json({ ok: false, error: lastErr || 'Generation failed' }, 502);
+      }
+
+      if (path === '/v1/admin/ai/publish' && request.method === 'POST') {
+        const adm = await getAdminSession(request, env);
+        if (!adm) return json({ ok: false, error: 'Admin access required' }, 403);
+        const body = await request.json().catch(() => ({}));
+        const col = String(body?.collection || 'articles').trim().toLowerCase();
+        const item = body?.draft;
+        if (!COLLECTIONS.has(col) || !item || !String(item.title || '').trim() || !String(item.body || '').trim()) {
+          return json({ ok: false, error: 'Invalid draft payload' }, 400);
+        }
+        const itemId = String(item.id || `${col.slice(0, 3)}_${Date.now()}`).trim();
+        const slug = String(item.slug || itemId).trim();
+        const payload = { ...item, id: itemId, slug, created_at: item.created_at || nowIso().slice(0, 10) };
+        await env.DB.prepare(
+          `INSERT INTO content_items (collection, item_id, slug, payload_json, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(collection, item_id) DO UPDATE SET
+             slug = excluded.slug, payload_json = excluded.payload_json, updated_at = excluded.updated_at`
+        ).bind(col, itemId, slug, JSON.stringify(payload), nowIso()).run();
+        return json({ ok: true, collection: col, id: itemId, slug });
       }
 
       if (path === '/v1/admin/ai/models' && request.method === 'GET') {
@@ -1414,6 +1633,20 @@ export default {
         if (!selectedText && !content && !subtitleText && !title) {
           return json({ ok: false, error: 'Nothing selected to explain.' }, 400);
         }
+        const cacheKey = await sha256Hex(JSON.stringify({
+          v: 1,
+          b: blockType.toLowerCase(),
+          t: title.toLowerCase(),
+          s: selectedText.toLowerCase(),
+          sub: subtitleText.slice(0, 500).toLowerCase(),
+          n: userNote.toLowerCase(),
+        }));
+        if (cfg.cache_enabled) {
+          const cached = await getAiCache(env, cacheKey);
+          if (cached) {
+            return json({ ok: true, answer: cached, summary: cached, cached: true });
+          }
+        }
         const allKeys = await loadAllAiKeys(env, true);
         const activeKeys = allKeys.filter((k) => k.value && k.enabled !== false && !cfg.disabled_keys.includes(k.name));
         if (!activeKeys.length) return json({ ok: false, error: 'AI explanation is not available right now.' }, 503);
@@ -1447,7 +1680,8 @@ export default {
               'INSERT INTO ai_usage (user_id, day, feature, provider, model, key_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
             ).bind(userId, day, 'explain', k.provider, model, k.name, nowIso()).run().catch(() => {});
             await saveAiSettings(env, { ...cfg, last_status: `${k.provider}/${model}`, last_error: '', last_used_at: nowIso() }).catch(() => {});
-            return json({ ok: true, answer, summary: answer });
+            if (cfg.cache_enabled) await setAiCache(env, cacheKey, blockType, answer);
+            return json({ ok: true, answer, summary: answer, cached: false });
           } catch (err) {
             lastErr = `${k.name}: ${String(err?.message || err)}`;
           }
@@ -1508,7 +1742,7 @@ export default {
         return json({
           ok: true,
           service: 'eduapi.uzarticle.online',
-          version: '2.2.0-d1',
+          version: '2.3.0-d1',
           counts,
         }, 200, 15);
       }
