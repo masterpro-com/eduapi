@@ -795,7 +795,7 @@ async function doLogin(){
   try{
     const id=document.getElementById('loginId').value.trim();
     const pw=document.getElementById('loginPw').value;
-    const r1=await fetch('/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identifier:id,password:pw})});
+    const r1=await fetch('/v1/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:id,username:id,password:pw})});
     const d1=await r1.json();
     if(!r1.ok||!d1.token) throw new Error(d1.error||'Login failed');
     const r2=await fetch('/v1/admin/session',{method:'POST',headers:{'Authorization':'Bearer '+d1.token}});
@@ -1953,14 +1953,14 @@ export default {
         const body = await request.json().catch(() => ({}));
         const suppliedPw = String(body?.password || '');
         const uRow = await env.DB.prepare(
-          'SELECT password_hash, salt FROM users WHERE id = ? LIMIT 1'
+          'SELECT pass_hash, salt FROM users WHERE id = ? LIMIT 1'
         ).bind(session.user.id).first();
-        if (uRow && uRow.password_hash && suppliedPw) {
+        if (uRow && uRow.pass_hash && suppliedPw) {
           const computed = await hashPassword(suppliedPw, uRow.salt);
-          if (!timingSafeEqual(computed, uRow.password_hash)) {
+          if (!timingSafeEqual(computed, uRow.pass_hash)) {
             return json({ ok: false, error: 'Incorrect password.' }, 403);
           }
-        } else if (uRow && uRow.password_hash && !suppliedPw) {
+        } else if (uRow && uRow.pass_hash && !suppliedPw) {
           return json({ ok: false, error: 'Password is required to delete your account.' }, 400);
         }
         await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(session.user.id).run();
