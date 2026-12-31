@@ -2783,6 +2783,191 @@ export default {
         }
       }
 
+      // ── Server-Authoritative Zero-Scroll Focus Challenge ──────────────────
+      if (path === '/v1/focus/start' || path === '/v1/focus/report' || path === '/v1/focus/summary') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const userId = String(session.user.id);
+        const isPlus = Boolean(session.user.is_premium) || String(session.user.role || '').toLowerCase() === 'admin';
+        const FREE_APPS = ['com.instagram.android', 'com.zhiliaoapp.musically', 'com.google.android.youtube'];
+
+        await env.DB.prepare(
+          `CREATE TABLE IF NOT EXISTS focus_sessions (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL,
+             duration_min INTEGER NOT NULL,
+             blocked_apps_json TEXT NOT NULL,
+             started_at_ms INTEGER NOT NULL,
+             ends_at_ms INTEGER NOT NULL,
+             status TEXT NOT NULL DEFAULT 'active',
+             broken_app TEXT NOT NULL DEFAULT '',
+             completed_at_ms INTEGER,
+             reward_xp INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT
+           )`
+        ).run();
+
+        const computeStats = async () => {
+          const agg = await env.DB.prepare(
+            `SELECT COUNT(*) AS cnt, COALESCE(SUM(duration_min), 0) AS mins, COALESCE(SUM(reward_xp), 0) AS xp
+             FROM focus_sessions WHERE user_id = ? AND status = 'completed'`
+          ).bind(userId).first();
+          const { results: dayRows } = await env.DB.prepare(
+            `SELECT DISTINCT substr(created_at, 1, 10) AS d
+             FROM focus_sessions WHERE user_id = ? AND status = 'completed'
+             ORDER BY d DESC LIMIT 60`
+          ).bind(userId).all();
+          const daySet = new Set((dayRows || []).map((r) => String(r.d || '')));
+          let streak = 0;
+          const cursor = new Date();
+          for (let i = 0; i < 60; i++) {
+            const iso = cursor.toISOString().slice(0, 10);
+            if (daySet.has(iso)) {
+              streak++;
+            } else if (i === 0) {
+              // Allow streak from yesterday if today not finished yet
+            } else {
+              break;
+            }
+            cursor.setUTCDate(cursor.getUTCDate() - 1);
+          }
+          return {
+            completed_count: Number(agg?.cnt || 0),
+            total_minutes: Number(agg?.mins || 0),
+            total_xp: Number(agg?.xp || 0),
+            streak,
+          };
+        };
+
+        if (path === '/v1/focus/summary' && request.method === 'GET') {
+          const active = await env.DB.prepare(
+            `SELECT id, duration_min, blocked_apps_json, started_at_ms, ends_at_ms, status
+             FROM focus_sessions WHERE user_id = ? AND status = 'active'
+             ORDER BY started_at_ms DESC LIMIT 1`
+          ).bind(userId).first();
+          const { results: recent } = await env.DB.prepare(
+            `SELECT id, duration_min, status, broken_app, reward_xp, created_at
+             FROM focus_sessions WHERE user_id = ?
+             ORDER BY started_at_ms DESC LIMIT 15`
+          ).bind(userId).all();
+          const stats = await computeStats();
+          return json({
+            ok: true,
+            server_now_ms: Date.now(),
+            is_plus: isPlus,
+            standard_apps: FREE_APPS,
+            active_session: active ? {
+              session_id: active.id,
+              duration_min: Number(active.duration_min),
+              blocked_apps: JSON.parse(active.blocked_apps_json || '[]'),
+              started_at_ms: Number(active.started_at_ms),
+              ends_at_ms: Number(active.ends_at_ms),
+              status: active.status,
+            } : null,
+            stats,
+            recent: recent || [],
+          });
+        }
+
+        if (path === '/v1/focus/start' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          let durationMin = Math.round(Number(body?.duration_min || 15));
+          let blockedApps = FREE_APPS;
+          if (isPlus) {
+            durationMin = Math.max(5, Math.min(180, durationMin || 25));
+            if (Array.isArray(body?.blocked_apps) && body.blocked_apps.length > 0) {
+              const cleaned = body.blocked_apps
+                .map((s) => String(s || '').trim().toLowerCase())
+                .filter((s) => /^[a-z0-9._]{3,120}$/.test(s))
+                .slice(0, 20);
+              if (cleaned.length > 0) blockedApps = Array.from(new Set(cleaned));
+            }
+          } else {
+            // Free tier strictly server-enforced: fixed durations & standard apps only
+            if (durationMin !== 15 && durationMin !== 25) durationMin = 15;
+            blockedApps = FREE_APPS;
+          }
+
+          const nowMs = Date.now();
+          const endsMs = nowMs + durationMin * 60_000;
+          const id = `fc_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+          await env.DB.prepare(
+            `UPDATE focus_sessions SET status = 'broken', broken_app = 'replaced'
+             WHERE user_id = ? AND status = 'active'`
+          ).bind(userId).run();
+
+          await env.DB.prepare(
+            `INSERT INTO focus_sessions
+               (id, user_id, duration_min, blocked_apps_json, started_at_ms, ends_at_ms, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`
+          ).bind(id, userId, durationMin, JSON.stringify(blockedApps), nowMs, endsMs, new Date(nowMs).toISOString()).run();
+
+          return json({
+            ok: true,
+            session_id: id,
+            duration_min: durationMin,
+            blocked_apps: blockedApps,
+            started_at_ms: nowMs,
+            ends_at_ms: endsMs,
+            server_now_ms: nowMs,
+            is_plus: isPlus,
+          }, 201);
+        }
+
+        if (path === '/v1/focus/report' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          const sessionId = String(body?.session_id || '').trim();
+          const action = String(body?.action || '').trim().toLowerCase();
+          if (!sessionId) return json({ ok: false, error: 'Missing session_id.' }, 400);
+
+          const row = await env.DB.prepare(
+            `SELECT * FROM focus_sessions WHERE id = ? AND user_id = ? LIMIT 1`
+          ).bind(sessionId, userId).first();
+          if (!row) return json({ ok: false, error: 'Focus session not found.' }, 404);
+          if (row.status !== 'active') {
+            return json({ ok: true, already_finalized: true, status: row.status, reward_xp: Number(row.reward_xp || 0), stats: await computeStats() });
+          }
+
+          if (action === 'break') {
+            const brokenApp = String(body?.broken_app || 'app_left').trim().slice(0, 120);
+            await env.DB.prepare(
+              `UPDATE focus_sessions SET status = 'broken', broken_app = ? WHERE id = ? AND user_id = ?`
+            ).bind(brokenApp, sessionId, userId).run();
+            return json({ ok: true, status: 'broken', broken_app: brokenApp, reward_xp: 0, stats: await computeStats() });
+          }
+
+          if (action === 'complete') {
+            const nowMs = Date.now();
+            const endsMs = Number(row.ends_at_ms || 0);
+            // Server clock enforcement (5s network grace). Rejects spoofed early completions!
+            if (nowMs < endsMs - 5_000) {
+              const remainSec = Math.ceil((endsMs - nowMs) / 1000);
+              return json({
+                ok: false,
+                error: `Focus session not finished yet (${remainSec}s left on server clock).`,
+                server_now_ms: nowMs,
+                ends_at_ms: endsMs,
+              }, 409);
+            }
+            const mins = Number(row.duration_min || 15);
+            const rewardXp = Math.min(400, mins * 2 + (mins >= 45 ? 25 : 0));
+            await env.DB.prepare(
+              `UPDATE focus_sessions SET status = 'completed', completed_at_ms = ?, reward_xp = ?
+               WHERE id = ? AND user_id = ? AND status = 'active'`
+            ).bind(nowMs, rewardXp, sessionId, userId).run();
+            return json({
+              ok: true,
+              status: 'completed',
+              reward_xp: rewardXp,
+              stats: await computeStats(),
+            });
+          }
+
+          return json({ ok: false, error: 'Invalid action.' }, 400);
+        }
+      }
+
       const chatMsgMatch = path.match(/^\/v1\/chats\/([a-z0-9_:-]+)\/messages$/i);
       if (chatMsgMatch) {
         const session = await getSessionUser(request, env);
