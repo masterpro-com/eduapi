@@ -2664,25 +2664,123 @@ export default {
         return json({ ok: true, rooms: [...dmRooms, ...defaultRooms] });
       }
 
-      if (path === '/v1/custom-emojis' && request.method === 'GET') {
-        let extra = [];
-        try {
+      if (path === '/v1/custom-emojis' || path.startsWith('/v1/custom-emojis/')) {
+        await env.DB.prepare(
+          `CREATE TABLE IF NOT EXISTS custom_emojis (
+             id TEXT PRIMARY KEY,
+             owner_id TEXT NOT NULL DEFAULT '',
+             label TEXT NOT NULL,
+             pack TEXT NOT NULL DEFAULT 'My Pack',
+             media_type TEXT NOT NULL DEFAULT 'image',
+             image_url TEXT NOT NULL DEFAULT '',
+             r2_key TEXT NOT NULL DEFAULT '',
+             tint TEXT NOT NULL DEFAULT '#38BDF8',
+             created_at TEXT
+           )`
+        ).run();
+        for (const colDef of [
+          "owner_id TEXT NOT NULL DEFAULT ''",
+          "media_type TEXT NOT NULL DEFAULT 'image'",
+          "r2_key TEXT NOT NULL DEFAULT ''"
+        ]) {
+          try { await env.DB.prepare(`ALTER TABLE custom_emojis ADD COLUMN ${colDef}`).run(); } catch {}
+        }
+
+        if (path === '/v1/custom-emojis' && request.method === 'GET') {
+          let extra = [];
+          try {
+            const { results } = await env.DB.prepare(
+              'SELECT id, owner_id, label, pack, media_type, image_url, tint, created_at FROM custom_emojis ORDER BY created_at DESC LIMIT 200'
+            ).all();
+            extra = results || [];
+          } catch {}
+          return json({ ok: true, items: extra }, 200, 60);
+        }
+
+        if (path === '/v1/custom-emojis' && request.method === 'POST') {
+          const session = await getSessionUser(request, env);
+          if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+          if (!env.MEDIA_R2 || typeof env.MEDIA_R2.put !== 'function') {
+            return json({ ok: false, error: 'Storage temporarily unavailable.' }, 503);
+          }
+          const ct = String(request.headers.get('content-type') || '').toLowerCase();
+          if (!ct.includes('multipart/form-data')) {
+            return json({ ok: false, error: 'Expected multipart/form-data upload.' }, 400);
+          }
+          const form = await request.formData();
+          const file = form.get('file');
+          if (!file || typeof file.arrayBuffer !== 'function') {
+            return json({ ok: false, error: 'Missing emoji file.' }, 400);
+          }
+          const buf = await file.arrayBuffer();
+          if (buf.byteLength === 0 || buf.byteLength > 4 * 1024 * 1024) {
+            return json({ ok: false, error: 'File must be between 1 byte and 4 MB.' }, 400);
+          }
+          const mime = String(file.type || 'image/png').toLowerCase();
+          const allowed = {
+            'image/png': 'png',
+            'image/webp': 'webp',
+            'image/gif': 'gif',
+            'image/jpeg': 'jpg',
+            'video/mp4': 'mp4',
+          };
+          const ext = allowed[mime];
+          if (!ext) return json({ ok: false, error: 'Unsupported emoji format.' }, 400);
+
+          const rawId = String(form.get('id') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+          const id = rawId || `ce_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+          const label = String(form.get('label') || 'Emoji').trim().slice(0, 40) || 'Emoji';
+          const pack = String(form.get('pack') || 'My Pack').trim().slice(0, 40) || 'My Pack';
+          const mediaType = mime === 'video/mp4' ? 'video' : (mime === 'image/gif' ? 'gif' : 'image');
+          const tint = /^#[0-9a-fA-F]{6}$/.test(String(form.get('tint') || '')) ? String(form.get('tint')) : '#38BDF8';
+          const ownerId = String(session.user.id);
+          const r2Key = `custom-emojis/${ownerId}/${id}.${ext}`;
+          const baseUrl = String(env.MEDIA_BASE_URL || 'https://media.uzarticle.online').replace(/\/+$/, '');
+          const imageUrl = `${baseUrl}/${r2Key}`;
+          const nowIso = new Date().toISOString();
+
+          await env.MEDIA_R2.put(r2Key, buf, {
+            httpMetadata: {
+              contentType: mime,
+              cacheControl: 'public, max-age=31536000, immutable',
+            },
+          });
           await env.DB.prepare(
-            `CREATE TABLE IF NOT EXISTS custom_emojis (
-               id TEXT PRIMARY KEY,
-               label TEXT NOT NULL,
-               pack TEXT NOT NULL DEFAULT 'Plus',
-               image_url TEXT NOT NULL DEFAULT '',
-               tint TEXT NOT NULL DEFAULT '#38BDF8',
-               created_at TEXT
-             )`
-          ).run();
-          const { results } = await env.DB.prepare(
-            'SELECT id, label, pack, image_url, tint FROM custom_emojis ORDER BY created_at DESC LIMIT 100'
-          ).all();
-          extra = results || [];
-        } catch {}
-        return json({ ok: true, items: extra }, 200, 120);
+            `INSERT INTO custom_emojis (id, owner_id, label, pack, media_type, image_url, r2_key, tint, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               label = excluded.label,
+               pack = excluded.pack,
+               media_type = excluded.media_type,
+               image_url = excluded.image_url,
+               r2_key = excluded.r2_key,
+               tint = excluded.tint`
+          ).bind(id, ownerId, label, pack, mediaType, imageUrl, r2Key, tint, nowIso).run();
+
+          return json({
+            ok: true,
+            item: { id, owner_id: ownerId, label, pack, media_type: mediaType, image_url: imageUrl, tint, created_at: nowIso }
+          }, 201);
+        }
+
+        const delMatch = path.match(/^\/v1\/custom-emojis\/([a-zA-Z0-9_-]+)$/);
+        if (delMatch && request.method === 'DELETE') {
+          const session = await getSessionUser(request, env);
+          if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+          const id = delMatch[1];
+          const existing = await env.DB.prepare(
+            'SELECT id, owner_id, r2_key FROM custom_emojis WHERE id = ? LIMIT 1'
+          ).bind(id).first();
+          if (!existing) return json({ ok: false, error: 'Not found' }, 404);
+          const isOwner = String(existing.owner_id || '') === String(session.user.id);
+          const isAdmin = String(session.user.role || '').toLowerCase() === 'admin';
+          if (!isOwner && !isAdmin) return json({ ok: false, error: 'Forbidden' }, 403);
+          if (existing.r2_key && env.MEDIA_R2 && typeof env.MEDIA_R2.delete === 'function') {
+            try { await env.MEDIA_R2.delete(existing.r2_key); } catch {}
+          }
+          await env.DB.prepare('DELETE FROM custom_emojis WHERE id = ?').bind(id).run();
+          return json({ ok: true, deleted: id });
+        }
       }
 
       const chatMsgMatch = path.match(/^\/v1\/chats\/([a-z0-9_:-]+)\/messages$/i);
