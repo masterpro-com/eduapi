@@ -2664,6 +2664,27 @@ export default {
         return json({ ok: true, rooms: [...dmRooms, ...defaultRooms] });
       }
 
+      if (path === '/v1/custom-emojis' && request.method === 'GET') {
+        let extra = [];
+        try {
+          await env.DB.prepare(
+            `CREATE TABLE IF NOT EXISTS custom_emojis (
+               id TEXT PRIMARY KEY,
+               label TEXT NOT NULL,
+               pack TEXT NOT NULL DEFAULT 'Plus',
+               image_url TEXT NOT NULL DEFAULT '',
+               tint TEXT NOT NULL DEFAULT '#38BDF8',
+               created_at TEXT
+             )`
+          ).run();
+          const { results } = await env.DB.prepare(
+            'SELECT id, label, pack, image_url, tint FROM custom_emojis ORDER BY created_at DESC LIMIT 100'
+          ).all();
+          extra = results || [];
+        } catch {}
+        return json({ ok: true, items: extra }, 200, 120);
+      }
+
       const chatMsgMatch = path.match(/^\/v1\/chats\/([a-z0-9_:-]+)\/messages$/i);
       if (chatMsgMatch) {
         const session = await getSessionUser(request, env);
@@ -2676,21 +2697,47 @@ export default {
         }
 
         if (request.method === 'GET') {
+          const afterParam = String(url.searchParams.get('after') || '').trim();
+          let afterIso = '';
+          if (afterParam) {
+            if (afterParam.startsWith('msg_')) {
+              const ref = await env.DB.prepare('SELECT created_at FROM chat_messages WHERE id = ? LIMIT 1').bind(afterParam).first();
+              afterIso = String(ref?.created_at || '');
+            } else {
+              afterIso = afterParam;
+            }
+          }
           const stmt = isDm
-            ? env.DB.prepare(
-                `SELECT id, room, sender_id, sender_name, text, created_at
-                 FROM chat_messages
-                 WHERE room = ?
-                 ORDER BY created_at ASC
-                 LIMIT 200`
-              ).bind(roomId)
-            : env.DB.prepare(
-                `SELECT id, room, sender_id, sender_name, text, created_at
-                 FROM chat_messages
-                 WHERE room = ? AND owner_user_id = ?
-                 ORDER BY created_at ASC
-                 LIMIT 200`
-              ).bind(roomId, session.user.id);
+            ? (afterIso
+                ? env.DB.prepare(
+                    `SELECT id, room, sender_id, sender_name, text, created_at
+                     FROM chat_messages
+                     WHERE room = ? AND created_at > ?
+                     ORDER BY created_at ASC
+                     LIMIT 200`
+                  ).bind(roomId, afterIso)
+                : env.DB.prepare(
+                    `SELECT id, room, sender_id, sender_name, text, created_at
+                     FROM chat_messages
+                     WHERE room = ?
+                     ORDER BY created_at ASC
+                     LIMIT 200`
+                  ).bind(roomId))
+            : (afterIso
+                ? env.DB.prepare(
+                    `SELECT id, room, sender_id, sender_name, text, created_at
+                     FROM chat_messages
+                     WHERE room = ? AND owner_user_id = ? AND created_at > ?
+                     ORDER BY created_at ASC
+                     LIMIT 200`
+                  ).bind(roomId, session.user.id, afterIso)
+                : env.DB.prepare(
+                    `SELECT id, room, sender_id, sender_name, text, created_at
+                     FROM chat_messages
+                     WHERE room = ? AND owner_user_id = ?
+                     ORDER BY created_at ASC
+                     LIMIT 200`
+                  ).bind(roomId, session.user.id));
           const { results } = await stmt.all();
           const messages = (results || []).map((m) => ({
             ...m,
@@ -2701,7 +2748,9 @@ export default {
 
         if (request.method === 'POST') {
           const body = await request.json().catch(() => null);
-          const text = String(body?.text || '').trim().slice(0, 2000);
+          const rawText = String(body?.text || '').trim().slice(0, 2000);
+          const canCustomEmoji = Boolean(session.user.is_premium) || session.user.role === 'admin';
+          const text = (canCustomEmoji ? rawText : rawText.replace(/\[ce:[a-z0-9_]+\]/gi, '')).trim();
           if (!text) return json({ ok: false, error: 'Empty message' }, 400);
           const msg = {
             id: `msg_${randomHex(8)}`,
