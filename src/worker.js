@@ -1,3 +1,4 @@
+import { SEED_ARTICLES, SEED_GRAMMAR } from './seed-content.js';
 /**
  * eduapi.uzarticle.online — Dedicated Backend for Article Edu (Cloudflare Worker + D1 SQLite)
  *
@@ -1377,6 +1378,49 @@ async function publishDraft(){
 </html>`;
 }
 
+
+
+let _seedChecked = false;
+async function ensureSeedContent(env) {
+  if (_seedChecked || !env?.DB) return;
+  try {
+    const flag = await env.DB.prepare(
+      "SELECT value_json FROM app_config WHERE key = 'seed_content_v1'"
+    ).first();
+    if (flag) {
+      _seedChecked = true;
+      return;
+    }
+    const ts = nowIso();
+    const stmts = [];
+    for (const a of SEED_ARTICLES) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO content_items (collection, item_id, slug, payload_json, updated_at)
+           VALUES ('articles', ?, ?, ?, ?)`
+        ).bind(a.id, a.slug, JSON.stringify({ ...a, created_at: ts }), ts)
+      );
+    }
+    for (const g of SEED_GRAMMAR) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO content_items (collection, item_id, slug, payload_json, updated_at)
+           VALUES ('grammar', ?, ?, ?, ?)`
+        ).bind(g.id, g.id, JSON.stringify({ ...g, created_at: ts }), ts)
+      );
+    }
+    stmts.push(
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO app_config (key, value_json, updated_at)
+         VALUES ('seed_content_v1', ?, ?)`
+      ).bind(JSON.stringify({ articles: SEED_ARTICLES.length, grammar: SEED_GRAMMAR.length, at: ts }), ts)
+    );
+    await env.DB.batch(stmts);
+    _seedChecked = true;
+  } catch {
+    // Non-fatal: skip if DB table isn't initialized yet
+  }
+}
 
 export default {
   async fetch(request, env) {
@@ -2830,6 +2874,7 @@ export default {
       }
 
       if (path === '/v1/snapshot') {
+        await ensureSeedContent(env);
         const [counts, articles, grammar, listening, media, playlists, shop, stats] = await Promise.all([
           getCounts(env),
           readCollection(env, 'articles'),
@@ -2843,7 +2888,7 @@ export default {
         return json({ ok: true, counts, articles, grammar, listening, media, playlists, shop, stats }, 200, 60);
       }
 
-      if (path === '/v1/articles') return json({ ok: true, items: await readCollection(env, 'articles') }, 200, 60);
+      if (path === '/v1/articles') { await ensureSeedContent(env); return json({ ok: true, items: await readCollection(env, 'articles') }, 200, 60); }
       const artMatch = path.match(/^\/v1\/articles\/([^/]+)$/);
       if (artMatch) {
         const key = decodeURIComponent(artMatch[1]);
@@ -2854,7 +2899,7 @@ export default {
         return json({ ok: true, item: JSON.parse(row.payload_json) }, 200, 60);
       }
 
-      if (path === '/v1/grammar') return json({ ok: true, items: await readCollection(env, 'grammar') }, 200, 60);
+      if (path === '/v1/grammar') { await ensureSeedContent(env); return json({ ok: true, items: await readCollection(env, 'grammar') }, 200, 60); }
       if (path === '/v1/listening') return json({ ok: true, items: await readCollection(env, 'listening') }, 200, 60);
       if (path === '/v1/media') {
         const items = await listCombinedMedia(env);
