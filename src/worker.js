@@ -218,15 +218,28 @@ async function ensureWallet(env, userId) {
   ).bind(userId).first();
 }
 
+const ALLOWED_ORIGINS = new Set([
+  'https://uzarticle.online',
+  'https://myaccount.uzarticle.online',
+  'https://eduapi.uzarticle.online',
+  'https://docs.uzarticle.online',
+]);
+
+let _activeOrigin = 'https://eduapi.uzarticle.online';
+
 const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Sync-Secret, X-Admin-Token',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
 };
 
 function json(data, status = 200, cacheSec = 0) {
   const headers = {
     ...CORS_HEADERS,
+    'Access-Control-Allow-Origin': _activeOrigin,
+    'Vary': 'Origin',
     'Content-Type': 'application/json; charset=utf-8',
   };
   if (cacheSec > 0) {
@@ -1424,8 +1437,10 @@ async function ensureSeedContent(env) {
 
 export default {
   async fetch(request, env) {
+    const reqOrigin = request.headers.get('Origin') || '';
+    _activeOrigin = ALLOWED_ORIGINS.has(reqOrigin) ? reqOrigin : 'https://eduapi.uzarticle.online';
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, { status: 204, headers: { ...CORS_HEADERS, 'Access-Control-Allow-Origin': _activeOrigin, 'Vary': 'Origin' } });
     }
 
     const url = new URL(request.url);
@@ -1433,8 +1448,8 @@ export default {
 
     try {
       // ── Hidden AI Control Center Page (path controlled by ADMIN_PANEL_PATH) ─
-      const hiddenPath = String(env.ADMIN_PANEL_PATH || '/panel-ai-9x7k').trim().replace(/\/+$/, '');
-      if (path === hiddenPath && request.method === 'GET') {
+      const hiddenPath = String(env.ADMIN_PANEL_PATH || '').trim().replace(/\/+$/, '');
+      if (hiddenPath && path === hiddenPath && request.method === 'GET') {
         return new Response(buildHiddenAiAdminHtml(), {
           status: 200,
           headers: {
