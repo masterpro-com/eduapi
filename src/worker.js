@@ -2218,12 +2218,77 @@ export default {
         return json({ ok: true, avatar_url: avatarUrl });
       }
 
+      const APPEARANCE_THEMES = new Set(['ocean', 'violet', 'emerald', 'sunset', 'midnight', 'gold']);
+      const APPEARANCE_PATTERNS = new Set(['none', 'stars', 'waves', 'grid', 'diamonds']);
+      const APPEARANCE_BADGES = new Set(['none', 'verified_star', 'diamond', 'bolt', 'crown', 'flame', 'book', 'spark', 'shield']);
+
+      async function getAppearance(db, userId, isPremium) {
+        const fallback = isPremium
+          ? { theme: 'ocean', pattern: 'stars', badge: 'verified_star' }
+          : { theme: 'ocean', pattern: 'none', badge: 'none' };
+        try {
+          await db.prepare(
+            `CREATE TABLE IF NOT EXISTS user_appearance (
+               user_id TEXT PRIMARY KEY,
+               theme TEXT NOT NULL DEFAULT 'ocean',
+               pattern TEXT NOT NULL DEFAULT 'none',
+               badge TEXT NOT NULL DEFAULT 'none',
+               updated_at TEXT
+             )`
+          ).run();
+          const row = await db.prepare(
+            'SELECT theme, pattern, badge FROM user_appearance WHERE user_id = ?'
+          ).bind(userId).first();
+          if (!row) return fallback;
+          return {
+            theme: APPEARANCE_THEMES.has(row.theme) ? row.theme : fallback.theme,
+            pattern: APPEARANCE_PATTERNS.has(row.pattern) ? row.pattern : fallback.pattern,
+            badge: APPEARANCE_BADGES.has(row.badge) ? row.badge : fallback.badge,
+          };
+        } catch {
+          return fallback;
+        }
+      }
+
+      if (path === '/v1/me/appearance' && (request.method === 'PATCH' || request.method === 'PUT' || request.method === 'POST')) {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const canCustomize = Boolean(session.user.is_premium) || session.user.role === 'admin';
+        if (!canCustomize) {
+          return json({ ok: false, error: 'Plus membership required for profile customization' }, 403);
+        }
+        const body = await request.json().catch(() => null);
+        const theme = APPEARANCE_THEMES.has(String(body?.theme || '')) ? String(body.theme) : 'ocean';
+        const pattern = APPEARANCE_PATTERNS.has(String(body?.pattern || '')) ? String(body.pattern) : 'stars';
+        const badge = APPEARANCE_BADGES.has(String(body?.badge || '')) ? String(body.badge) : 'verified_star';
+        await env.DB.prepare(
+          `CREATE TABLE IF NOT EXISTS user_appearance (
+             user_id TEXT PRIMARY KEY,
+             theme TEXT NOT NULL DEFAULT 'ocean',
+             pattern TEXT NOT NULL DEFAULT 'none',
+             badge TEXT NOT NULL DEFAULT 'none',
+             updated_at TEXT
+           )`
+        ).run();
+        await env.DB.prepare(
+          `INSERT INTO user_appearance (user_id, theme, pattern, badge, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             theme = excluded.theme,
+             pattern = excluded.pattern,
+             badge = excluded.badge,
+             updated_at = excluded.updated_at`
+        ).bind(session.user.id, theme, pattern, badge, nowIso()).run();
+        return json({ ok: true, appearance: { theme, pattern, badge } });
+      }
+
       if (path === '/v1/me') {
         const session = await getSessionUser(request, env);
         if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
 
         if (request.method === 'GET') {
-          return json({ ok: true, user: selfUser(session.user) });
+          const appearance = await getAppearance(env.DB, session.user.id, Boolean(session.user.is_premium) || session.user.role === 'admin');
+          return json({ ok: true, user: { ...selfUser(session.user), is_premium: Boolean(session.user.is_premium) || session.user.role === 'admin', appearance } });
         }
 
         if (request.method === 'PATCH' || request.method === 'PUT') {
@@ -2257,10 +2322,19 @@ export default {
              WHERE id = ?`
           ).bind(name, username, bio, phone, avatarUrl, nowIso(), session.user.id).run();
 
-          const updated = await env.DB.prepare(
-            'SELECT id, name, username, email, phone, avatar_url, bio, verified, role, created_at FROM users WHERE id = ?'
-          ).bind(session.user.id).first();
-          return json({ ok: true, user: selfUser(updated) });
+          let updated = null;
+          try {
+            updated = await env.DB.prepare(
+              'SELECT id, name, username, email, phone, avatar_url, bio, verified, is_premium, role, created_at FROM users WHERE id = ?'
+            ).bind(session.user.id).first();
+          } catch {
+            updated = await env.DB.prepare(
+              'SELECT id, name, username, email, phone, avatar_url, bio, verified, 0 AS is_premium, role, created_at FROM users WHERE id = ?'
+            ).bind(session.user.id).first();
+          }
+          const isPrem = Boolean(updated?.is_premium) || updated?.role === 'admin';
+          const appearance = await getAppearance(env.DB, session.user.id, isPrem);
+          return json({ ok: true, user: { ...selfUser(updated), is_premium: isPrem, appearance } });
         }
       }
 
