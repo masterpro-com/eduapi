@@ -2609,6 +2609,41 @@ export default {
         }
       }
 
+      // ── Edit existing chat message (PATCH /v1/chats/:room/messages/:msgId) ─
+      const chatEditMatch = path.match(/^\/v1\/chats\/([a-z0-9_:-]+)\/messages\/([a-z0-9_:-]+)$/i);
+      if (chatEditMatch && request.method === 'PATCH') {
+        const session = await getSessionUser(request, env);
+        if (!session) return json({ ok: false, error: 'Unauthorized' }, 401);
+        const roomId = chatEditMatch[1].toLowerCase();
+        const msgId = chatEditMatch[2];
+        const dmParts = parseDmParticipants(roomId);
+        if (dmParts && !dmParts.includes(String(session.user.id).toLowerCase())) {
+          return json({ ok: false, error: 'Forbidden' }, 403);
+        }
+        const existing = await env.DB.prepare(
+          'SELECT id, room, sender_id, sender_name, text, created_at FROM chat_messages WHERE id = ? AND room = ?'
+        ).bind(msgId, roomId).first();
+        if (!existing) return json({ ok: false, error: 'Message not found' }, 404);
+        if (String(existing.sender_id || '').toLowerCase() !== String(session.user.id).toLowerCase()) {
+          return json({ ok: false, error: 'You can only edit your own messages' }, 403);
+        }
+        const body = await request.json().catch(() => null);
+        const newText = String(body?.text || '').trim().slice(0, 2000);
+        if (!newText) return json({ ok: false, error: 'Empty message' }, 400);
+        await env.DB.prepare(
+          'UPDATE chat_messages SET text = ? WHERE id = ? AND room = ?'
+        ).bind(newText, msgId, roomId).run();
+        return json({
+          ok: true,
+          message: {
+            ...existing,
+            text: newText,
+            is_mine: true,
+            edited: true,
+          },
+        });
+      }
+
       // ── Global Search (Users, Messages, Articles, Media) ────────────────
       if (path === '/v1/search' && request.method === 'GET') {
         const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
