@@ -2446,12 +2446,22 @@ export default {
       if (userMatch && request.method === 'GET') {
         const rawHandle = decodeURIComponent(userMatch[1]).trim();
         const uname = normalizeUsername(rawHandle);
-        const row = await env.DB.prepare(
-          `SELECT id, name, username, avatar_url, bio, verified, created_at
-           FROM users
-           WHERE lower(username) = ? OR id = ? OR lower(name) = ?
-           LIMIT 1`
-        ).bind(uname, rawHandle, rawHandle.toLowerCase()).first();
+        let row = null;
+        try {
+          row = await env.DB.prepare(
+            `SELECT id, name, username, avatar_url, bio, verified, is_premium, role, created_at
+             FROM users
+             WHERE lower(username) = ? OR id = ? OR lower(name) = ?
+             LIMIT 1`
+          ).bind(uname, rawHandle, rawHandle.toLowerCase()).first();
+        } catch {
+          row = await env.DB.prepare(
+            `SELECT id, name, username, avatar_url, bio, verified, 0 AS is_premium, role, created_at
+             FROM users
+             WHERE lower(username) = ? OR id = ? OR lower(name) = ?
+             LIMIT 1`
+          ).bind(uname, rawHandle, rawHandle.toLowerCase()).first();
+        }
 
         const mediaItems = await readCollection(env, 'media', 300);
         const authored = mediaItems.filter((m) => {
@@ -2466,8 +2476,53 @@ export default {
           return json({ ok: false, error: 'Profile not found' }, 404);
         }
 
+        const isPrem = row ? (Boolean(row.is_premium) || row.role === 'admin') : false;
+        let xp = 0;
+        let streak = 0;
+        let focusCount = 0;
+        let appearance = null;
+        if (row) {
+          try {
+            const wal = await env.DB.prepare(
+              'SELECT xp, streak FROM user_wallet WHERE user_id = ? LIMIT 1'
+            ).bind(row.id).first();
+            if (wal) {
+              xp = Number(wal.xp || 0);
+              streak = Number(wal.streak || 0);
+            }
+          } catch {}
+          try {
+            const fsRow = await env.DB.prepare(
+              "SELECT COUNT(*) AS cnt FROM focus_sessions WHERE user_id = ? AND status = 'completed'"
+            ).bind(row.id).first();
+            focusCount = Number(fsRow?.cnt || 0);
+          } catch {}
+          try {
+            appearance = await getAppearance(env.DB, row.id, isPrem);
+          } catch {}
+        }
+
+        const viewsCount = authored.reduce((acc, m) => acc + Number(m.views || 0), 0);
+        const achievements = [];
+        if (row?.verified) achievements.push({ id: 'verified', title: 'Verified', subtitle: 'Official verified account' });
+        if (isPrem) achievements.push({ id: 'plus', title: 'Article Edu Plus', subtitle: 'Plus member supporter' });
+        if (authored.length > 0) achievements.push({ id: 'creator', title: 'Contributor', subtitle: `${authored.length} published lessons` });
+        if (streak >= 7) achievements.push({ id: 'streak_7', title: `${streak}-Day Streak`, subtitle: 'Consistent daily learner' });
+        else if (streak >= 3) achievements.push({ id: 'streak_3', title: `${streak}-Day Streak`, subtitle: 'Building daily momentum' });
+        if (focusCount >= 5) achievements.push({ id: 'focus_5', title: 'Focus Finisher', subtitle: `${focusCount} focus sessions completed` });
+        else if (focusCount >= 1) achievements.push({ id: 'focus_1', title: 'First Focus', subtitle: 'Completed a focus session' });
+        if (xp >= 500) achievements.push({ id: 'xp_500', title: 'Rising Scholar', subtitle: `${xp} XP earned` });
+        else if (xp >= 100) achievements.push({ id: 'xp_100', title: 'Active Learner', subtitle: `${xp} XP earned` });
+
         const profile = row
-          ? publicUser(row)
+          ? {
+              ...publicUser(row),
+              is_premium: isPrem,
+              role: row.role || 'user',
+              status: appearance?.badge && appearance.badge !== 'none' ? appearance.badge.replace(/_/g, ' ') : '',
+              theme: appearance?.theme || 'ocean',
+              badge: appearance?.badge || 'none',
+            }
           : {
               id: `creator_${uname || 'unknown'}`,
               name: rawHandle,
@@ -2475,6 +2530,11 @@ export default {
               avatar_url: '',
               bio: 'Article contributor',
               verified: false,
+              is_premium: false,
+              role: 'user',
+              status: '',
+              theme: 'ocean',
+              badge: 'none',
               created_at: '',
             };
 
@@ -2483,8 +2543,12 @@ export default {
           profile,
           stats: {
             media_count: authored.length,
-            views_count: authored.reduce((acc, m) => acc + Number(m.views || 0), 0),
+            views_count: viewsCount,
+            xp,
+            streak,
+            focus_sessions: focusCount,
           },
+          achievements,
           media: authored,
         }, 200, 30);
       }
