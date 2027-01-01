@@ -312,7 +312,7 @@ async function awardWalletXp(env, userId, xpAmount) {
   } catch {}
 }
 
-async function loadRoomPayload(env, room) {
+async function loadRoomPayload(env, room, viewerId = '') {
   const { results: players } = await env.DB.prepare(
     'SELECT * FROM wc_players WHERE room_id = ? ORDER BY seat ASC'
   ).bind(room.id).all();
@@ -344,6 +344,7 @@ async function loadRoomPayload(env, room) {
     winner_id: room.winner_id,
     winner_name: room.winner_name,
     host_id: room.host_id,
+    my_user_id: String(viewerId || ''),
     active_user_id: activePlayer ? activePlayer.user_id : '',
     active_user_name: activePlayer ? activePlayer.display_name : '',
     share_url: `https://go.uzarticle.online/w/${room.code}`,
@@ -506,7 +507,7 @@ export async function handleWordChain(request, env, path, json, getSessionUser) 
        VALUES (?, ?, ?, ?, 0, 1, 0, 0, 0, 0, 0)`
     ).bind(id, me.id, myName, myAvatar).run();
     const room = await env.DB.prepare('SELECT * FROM wc_rooms WHERE id = ? LIMIT 1').bind(id).first();
-    return json({ ok: true, room: await loadRoomPayload(env, room) }, 201);
+    return json({ ok: true, room: await loadRoomPayload(env, room, me.id) }, 201);
   }
 
   // POST /v1/word-chain/quick-match
@@ -535,7 +536,7 @@ export async function handleWordChain(request, env, path, json, getSessionUser) 
         ).bind(`${myName} joined!`, Date.now(), open.id).run();
       }
       const updated = await env.DB.prepare('SELECT * FROM wc_rooms WHERE id = ? LIMIT 1').bind(open.id).first();
-      return json({ ok: true, room: await loadRoomPayload(env, updated) });
+      return json({ ok: true, room: await loadRoomPayload(env, updated, me.id) });
     }
     // Create a fresh 6-player room
     const id = `wc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -553,7 +554,7 @@ export async function handleWordChain(request, env, path, json, getSessionUser) 
        VALUES (?, ?, ?, ?, 0, 1, 0, 0, 0, 0, 0)`
     ).bind(id, me.id, myName, myAvatar).run();
     const room = await env.DB.prepare('SELECT * FROM wc_rooms WHERE id = ? LIMIT 1').bind(id).first();
-    return json({ ok: true, room: await loadRoomPayload(env, room) }, 201);
+    return json({ ok: true, room: await loadRoomPayload(env, room, me.id) }, 201);
   }
 
   // Room-specific routes: /v1/word-chain/rooms/:code(/action)
@@ -572,7 +573,7 @@ export async function handleWordChain(request, env, path, json, getSessionUser) 
     if (clientVer > 0 && clientVer === Number(room.version)) {
       return json({ ok: true, unchanged: true, version: Number(room.version) });
     }
-    return json({ ok: true, room: await loadRoomPayload(env, room) });
+    return json({ ok: true, room: await loadRoomPayload(env, room, me.id) });
   }
 
   // POST join
@@ -594,7 +595,7 @@ export async function handleWordChain(request, env, path, json, getSessionUser) 
       ).bind(`${myName} joined!`, Date.now(), room.id).run();
     }
     const updated = await env.DB.prepare('SELECT * FROM wc_rooms WHERE id = ? LIMIT 1').bind(room.id).first();
-    return json({ ok: true, room: await loadRoomPayload(env, updated) });
+    return json({ ok: true, room: await loadRoomPayload(env, updated, me.id) });
   }
 
   // POST start
@@ -612,7 +613,7 @@ export async function handleWordChain(request, env, path, json, getSessionUser) 
        last_event = 'Match started! Go!', version = version + 1, updated_at_ms = ? WHERE id = ?`
     ).bind(twist.id, twist.label, now, now + secs * 1000, now, room.id).run();
     const updated = await env.DB.prepare('SELECT * FROM wc_rooms WHERE id = ? LIMIT 1').bind(room.id).first();
-    return json({ ok: true, room: await loadRoomPayload(env, updated) });
+    return json({ ok: true, room: await loadRoomPayload(env, updated, me.id) });
   }
 
   // POST move
@@ -737,7 +738,7 @@ export async function handleWordChain(request, env, path, json, getSessionUser) 
       instant_xp: instantXp,
       attack: isAttack,
       bonus_note: bonusNote,
-      room: await loadRoomPayload(env, updated),
+      room: await loadRoomPayload(env, updated, me.id),
     });
   }
 

@@ -3404,6 +3404,20 @@ export default {
         return json({ ok: true, item: JSON.parse(row.payload_json) }, 200, 60);
       }
 
+      if (path === '/.well-known/assetlinks.json') {
+        const fp = String(env.APP_LINK_SHA256 || '5F:3D:F6:0C:7E:8D:A1:54:41:71:DA:A6:2E:D9:98:33:83:F6:40:55:2A:61:54:69:32:5F:7A:A7:0C:68:27:8E');
+        return json([
+          {
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+              namespace: 'android_app',
+              package_name: 'online.uzarticle.edu',
+              sha256_cert_fingerprints: [fp],
+            },
+          },
+        ], 200, 3600);
+      }
+
       if (path.startsWith('/v1/word-chain') || path.startsWith('/w/')) {
         const wcRes = await handleWordChain(request, env, path, json, getSessionUser);
         if (wcRes) return wcRes;
