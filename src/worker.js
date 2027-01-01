@@ -1,3 +1,4 @@
+import { handleWordChain } from './word-chain.js';
 import { SEED_ARTICLES, SEED_GRAMMAR, SEED_LISTENING, SEED_SPEAKING } from './seed-content.js';
 /**
  * eduapi.uzarticle.online — Dedicated Backend for Article Edu (Cloudflare Worker + D1 SQLite)
@@ -3401,6 +3402,11 @@ export default {
         ).bind('media', id, id).first();
         if (!row) return json({ ok: false, error: 'Not found' }, 404);
         return json({ ok: true, item: JSON.parse(row.payload_json) }, 200, 60);
+      }
+
+      if (path.startsWith('/v1/word-chain') || path.startsWith('/w/')) {
+        const wcRes = await handleWordChain(request, env, path, json, getSessionUser);
+        if (wcRes) return wcRes;
       }
 
       if (path === '/v1/shop') return json({ ok: true, items: await readCollection(env, 'shop') }, 200, 60);
