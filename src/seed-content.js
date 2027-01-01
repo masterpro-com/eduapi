@@ -360,3 +360,246 @@ Parallel: The app is **fast, reliable, and helpful** for learners.
 Parallel rhythm makes both speaking and writing sound confident and clear.`
   }
 ];
+
+export const SEED_LISTENING = [
+  {
+    id: 'seed_lis_hotel_booking',
+    title: 'Section 1: Hotel & Course Registration',
+    level: 'A2–B1',
+    category: 'Everyday',
+    duration: '3 min',
+    description: 'Practice catching spelling, room rates, dates, and polite self-corrections in a booking dialogue.',
+    audio_url: '',
+    transcript: `Receptionist: Good morning, Greenfield Language Centre. How can I help you?
+Caller: Hi, I would like to reserve a study room and accommodation for the summer course.
+Receptionist: Of course. Could I take your full name first?
+Caller: Yes, it is Azizbek Karimov. That is K-A-R-I-M-O-V.
+Receptionist: Thank you. And when are you planning to arrive?
+Caller: On the twelfth of July—oh sorry, I meant the fourteenth of July, because my flight arrives on Monday evening.
+Receptionist: Got it, arriving July 14th. Would you prefer a single room with breakfast included?
+Caller: Yes, please. How much is that per week?
+Receptionist: A single room with breakfast is £195 per week, and there is a refundable deposit of £50.
+Caller: That sounds fair. Does the price include Wi-Fi and library access?
+Receptionist: Yes, both are completely free for registered students.`,
+    questions: [
+      { q: 'When will the caller actually arrive?', options: ['July 12th', 'July 14th', 'July 20th'], answer: 1 },
+      { q: 'What is the weekly price for a single room with breakfast?', options: ['£150', '£195', '£245'], answer: 1 },
+      { q: 'Which extras are included for free?', options: ['Airport pickup and lunch', 'Wi-Fi and library access', 'Private tutoring and bus pass'], answer: 1 }
+    ]
+  },
+  {
+    id: 'seed_lis_campus_tour',
+    title: 'Section 2: University Campus Tour',
+    level: 'B1',
+    category: 'Education',
+    duration: '4 min',
+    description: 'Follow directions across a campus and identify opening hours of key student facilities.',
+    audio_url: '',
+    transcript: `Guide: Welcome everyone to our orientation walk. We are starting right here at the Main Gate. Directly ahead is the Clock Tower, and just to the left of it is the Central Library, which stays open until 11 PM on weekdays and 8 PM on weekends.
+Behind the library you will find the Student Union building. The ground floor has a quiet cafe, while the second floor houses the Career Advice Centre—you will need to book appointments online before visiting.
+If you turn right at the Clock Tower and walk past the sports field, you will reach the Science Annex. Remember that first-year workshops begin at 9 AM sharp on Monday in Room 204.`,
+    questions: [
+      { q: 'Where is the Central Library located?', options: ['Right of the Main Gate', 'Left of the Clock Tower', 'Behind the Science Annex'], answer: 1 },
+      { q: 'How late does the library stay open on weekends?', options: ['6 PM', '8 PM', '11 PM'], answer: 1 },
+      { q: 'What is on the second floor of the Student Union?', options: ['A quiet cafe', 'Room 204', 'Career Advice Centre'], answer: 2 }
+    ]
+  },
+  {
+    id: 'seed_lis_job_interview',
+    title: 'Section 1: Junior Designer Interview',
+    level: 'B1–B2',
+    category: 'Career',
+    duration: '4 min',
+    description: 'Listen for how candidates explain strengths, handle deadlines, and ask thoughtful follow-up questions.',
+    audio_url: '',
+    transcript: `Interviewer: Thanks for coming in, Madina. Could you tell me about a recent project you are proud of?
+Madina: Sure. Last semester I redesigned a local library website for mobile users. Many visitors struggled to search for books on their phones, so I simplified the navigation to three main tabs and improved text contrast.
+Interviewer: How did you measure whether the redesign worked?
+Madina: I tested the prototype with twelve students. Average search time dropped from almost two minutes to thirty-five seconds.
+Interviewer: Impressive. Do you have any questions about our team?
+Madina: Yes, how do designers and developers typically collaborate during a sprint here?
+Interviewer: We hold a short review every Tuesday and pair up early so feedback happens before coding starts.`,
+    questions: [
+      { q: 'What problem did Madina fix on the library website?', options: ['Slow server speeds', 'Difficult mobile navigation', 'Missing payment gateway'], answer: 1 },
+      { q: 'How fast did students find books after the redesign?', options: ['35 seconds', '1 minute', '2 minutes'], answer: 0 },
+      { q: 'When does the team hold its short review?', options: ['Every Monday', 'Every Tuesday', 'Every Friday'], answer: 1 }
+    ]
+  },
+  {
+    id: 'seed_lis_sleep_lecture',
+    title: 'Section 4: Sleep & Memory Consolidation',
+    level: 'B2–C1',
+    category: 'Academic',
+    duration: '5 min',
+    description: 'Track academic signpost phrases in a lecture explaining why sleep boosts exam retention.',
+    audio_url: '',
+    transcript: `Lecturer: Today we are examining the link between sleep and long-term memory. Firstly, it is a common myth that the brain simply switches off at night. In fact, during deep sleep, the brain actively replays patterns learned earlier in the day.
+However, not all sleep stages perform the same role. Deep slow-wave sleep stabilizes factual information—such as vocabulary lists or historical dates. In contrast, REM sleep helps connect new ideas with older memories, which supports creative problem solving.
+The key takeaway for students is clear: pulling an all-nighter may keep notes fresh for an hour, but getting seven to eight hours of rest dramatically outperforms late-night cramming over a full exam week.`,
+    questions: [
+      { q: 'Which sleep stage stabilizes factual information like vocabulary?', options: ['Light nap sleep', 'Deep slow-wave sleep', 'REM sleep'], answer: 1 },
+      { q: 'What does REM sleep mainly support?', options: ['Muscle repair only', 'Creative problem solving', 'Forgetting old memories'], answer: 1 },
+      { q: 'What does the lecturer recommend for exam week?', options: ['Late-night cramming', '7 to 8 hours of rest', 'Studying only in the morning'], answer: 1 }
+    ]
+  },
+  {
+    id: 'seed_lis_coffee_smalltalk',
+    title: 'Everyday English: Coffee Shop Catch-Up',
+    level: 'A2–B1',
+    category: 'Everyday',
+    duration: '2 min',
+    description: 'Recognize natural contractions, friendly phrasing, and weekend plans in casual speech.',
+    audio_url: '',
+    transcript: `Sam: Hey, long time no see! What are you grabbing?
+Dina: Just an iced latte. I have been working on my presentation all morning and really needed a break.
+Sam: Same here. Are you free on Saturday? A few of us are heading to the new book market downtown.
+Dina: That sounds great! What time are you meeting?
+Sam: Around eleven, right outside the metro station. I will message you the exact spot tonight.`,
+    questions: [
+      { q: 'Why did Dina come to the coffee shop?', options: ['To meet a client', 'She needed a break from her presentation', 'To buy a book'], answer: 1 },
+      { q: 'Where are Sam and his friends going on Saturday?', options: ['The cinema', 'The new book market', 'A park'], answer: 1 },
+      { q: 'Where will they meet?', options: ['Outside the metro station', 'Inside the library', 'At the cafe'], answer: 0 }
+    ]
+  },
+  {
+    id: 'seed_lis_climate_cities',
+    title: 'Section 3: Green Urban Architecture',
+    level: 'B2',
+    category: 'Science',
+    duration: '4 min',
+    description: 'Two students debate rooftop gardens, shaded streets, and cooling costs in growing cities.',
+    audio_url: '',
+    transcript: `Nora: For our seminar paper, should we focus on solar panels or green rooftops?
+Tim: Rooftop gardens are more interesting because they reduce both heat inside buildings and rainwater runoff during storms.
+Nora: True, though maintenance can be expensive unless the building uses drought-resistant plants.
+Tim: Exactly. Cities that planted native grasses and added shaded bus stops lowered street temperatures by up to three degrees during peak summer afternoons.
+Nora: Let us compare installation cost against five-year cooling savings. That will give our conclusion strong numbers.`,
+    questions: [
+      { q: 'What are two benefits of green rooftops mentioned by Tim?', options: ['Lower heat and reduced rainwater runoff', 'Free electricity and parking', 'Faster internet and quiet roads'], answer: 0 },
+      { q: 'How can buildings lower rooftop garden maintenance costs?', options: ['Hiring more staff', 'Using drought-resistant plants', 'Watering twice a day'], answer: 1 },
+      { q: 'How much did street temperatures drop in the example cities?', options: ['Up to 1 degree', 'Up to 3 degrees', 'Up to 10 degrees'], answer: 1 }
+    ]
+  },
+  {
+    id: 'seed_lis_library_card',
+    title: 'Section 1: Renewing a Library Membership',
+    level: 'A2',
+    category: 'Everyday',
+    duration: '2 min',
+    description: 'Listen for membership numbers, renewal fees, and borrowing limits.',
+    audio_url: '',
+    transcript: `Librarian: Hello, how can I assist you today?
+Member: Hi, my library card expired last week and I would like to renew it.
+Librarian: Certainly. May I have your card number?
+Member: It is L-4-8-2-9.
+Librarian: Great, I have your account here. Renewal is free for students, and you can borrow up to six books for three weeks at a time.
+Member: Can I renew them online if I need extra time?
+Librarian: Yes, as long as nobody else has reserved the book.`,
+    questions: [
+      { q: 'How much does student renewal cost?', options: ['Free', '$5', '$10'], answer: 0 },
+      { q: 'How many books can a member borrow at once?', options: ['Three', 'Six', 'Ten'], answer: 1 },
+      { q: 'When can you renew a book online?', options: ['Only on Sundays', 'If nobody else reserved it', 'Never'], answer: 1 }
+    ]
+  },
+  {
+    id: 'seed_lis_tech_ethics',
+    title: 'Section 4: Digital Minimalism & Focus',
+    level: 'B2–C1',
+    category: 'Technology',
+    duration: '5 min',
+    description: 'Follow a structured talk on notification design, attention span, and intentional phone habits.',
+    audio_url: '',
+    transcript: `Speaker: Most modern apps are engineered to keep users checking their screens repeatedly. Every red badge and buzz triggers a small spike of curiosity, pulling your attention away from meaningful work.
+In contrast, digital minimalism asks a simple question before installing any tool: does this genuinely serve something I value deeply?
+Research suggests that simply silencing non-human notifications—such as promo alerts and autoplay recommendations—recovers nearly an hour of focused mental energy each day. You do not need to quit technology; you only need to decide when and why you open it.`,
+    questions: [
+      { q: 'What is the core question of digital minimalism?', options: ['Is this app free?', 'Does this serve something I value deeply?', 'Do my friends use this app?'], answer: 1 },
+      { q: 'Which notifications should be silenced first according to the talk?', options: ['Calls from family', 'Non-human alerts like promos and autoplay', 'Calendar alarms'], answer: 1 },
+      { q: 'What does the speaker conclude?', options: ['Quit all technology', 'Use technology intentionally', 'Check email every ten minutes'], answer: 1 }
+    ]
+  }
+];
+
+export const SEED_SPEAKING = [
+  {
+    id: 'seed_spk_p1_hometown',
+    part: 'Part 1',
+    topic: 'Hometown',
+    level: 'A2–B1',
+    prompt: 'Describe your hometown and what makes it special for visitors.',
+    bullets: ['Where it is located', 'What people usually visit there', 'How it has changed recently'],
+    tip: 'Aim for 3–4 natural sentences per answer with one specific detail.'
+  },
+  {
+    id: 'seed_spk_p1_routine',
+    part: 'Part 1',
+    topic: 'Daily Routine',
+    level: 'B1',
+    prompt: 'What part of your daily routine do you enjoy the most, and why?',
+    bullets: ['Time of day', 'What you normally do', 'Why it helps your mood or focus'],
+    tip: 'Use present simple for habits and add a short example.'
+  },
+  {
+    id: 'seed_spk_p1_reading',
+    part: 'Part 1',
+    topic: 'Reading & Learning',
+    level: 'B1–B2',
+    prompt: 'Do you prefer reading printed books or digital articles? Why?',
+    bullets: ['Your preference', 'One advantage over the other', 'When you choose each format'],
+    tip: 'Balance your answer with phrases like "I tend to prefer..." or "It depends on..."'
+  },
+  {
+    id: 'seed_spk_p2_article',
+    part: 'Part 2',
+    topic: 'A Memorable Article or Book',
+    level: 'B2',
+    prompt: 'Describe a book or article that changed the way you think.',
+    bullets: ['What it was about', 'Where and when you read it', 'Why it mattered to you', 'How it influenced your habits'],
+    tip: 'Speak steadily for 1.5 to 2 minutes. Move smoothly through each bullet point.'
+  },
+  {
+    id: 'seed_spk_p2_skill',
+    part: 'Part 2',
+    topic: 'A Useful Skill You Learned',
+    level: 'B1–B2',
+    prompt: 'Describe a useful skill you learned recently outside of school.',
+    bullets: ['What the skill is', 'How you learned it', 'What difficulties you faced', 'Why it is helpful today'],
+    tip: 'Use past simple for the learning story and present perfect for your progress.'
+  },
+  {
+    id: 'seed_spk_p2_place',
+    part: 'Part 2',
+    topic: 'A Quiet Place to Focus',
+    level: 'B1–B2',
+    prompt: 'Describe a quiet place where you like to study, read, or relax.',
+    bullets: ['Where the place is', 'What it looks like', 'How often you go there', 'Why you enjoy spending time there'],
+    tip: 'Add sensory adjectives (bright, calm, airy, cozy) to lift lexical resource.'
+  },
+  {
+    id: 'seed_spk_p3_tech_lang',
+    part: 'Part 3',
+    topic: 'Technology & Language Learning',
+    level: 'B2–C1',
+    prompt: 'How has technology changed the way young people learn foreign languages?',
+    bullets: ['Access to authentic media', 'Instant feedback vs deep practice', 'Risks of distraction'],
+    tip: 'Structure your response: direct opinion → reason → short real-world example.'
+  },
+  {
+    id: 'seed_spk_p3_focus',
+    part: 'Part 3',
+    topic: 'Attention & Modern Work',
+    level: 'B2–C1',
+    prompt: 'Why do many people find it harder to concentrate deeply today than in the past?',
+    bullets: ['Role of notifications and short videos', 'Workplace multitasking', 'Possible solutions'],
+    tip: 'Use contrast linkers such as "whereas", "while", and "on the other hand".'
+  },
+  {
+    id: 'seed_spk_p3_education',
+    part: 'Part 3',
+    topic: 'Future of Education',
+    level: 'B2–C1',
+    prompt: 'Will self-directed online study eventually replace traditional classrooms?',
+    bullets: ['Flexibility of online study', 'Value of mentors and peers', 'A balanced hybrid future'],
+    tip: 'Avoid giving a one-word answer—explain both sides before stating your view.'
+  }
+];

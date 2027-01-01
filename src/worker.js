@@ -1,4 +1,4 @@
-import { SEED_ARTICLES, SEED_GRAMMAR } from './seed-content.js';
+import { SEED_ARTICLES, SEED_GRAMMAR, SEED_LISTENING, SEED_SPEAKING } from './seed-content.js';
 /**
  * eduapi.uzarticle.online — Dedicated Backend for Article Edu (Cloudflare Worker + D1 SQLite)
  *
@@ -19,6 +19,7 @@ const COLLECTIONS = new Set([
   'articles',
   'grammar',
   'listening',
+  'speaking',
   'media',
   'playlists',
   'shop',
@@ -382,7 +383,8 @@ async function readCollection(env, collection, limit = 500) {
   if (rows.length === 0) {
     if (collection === 'articles') return STARTER_ARTICLES;
     if (collection === 'grammar') return STARTER_GRAMMAR;
-    if (collection === 'listening') return STARTER_LISTENING;
+    if (collection === 'listening') return SEED_LISTENING;
+    if (collection === 'speaking') return SEED_SPEAKING;
   }
   return rows;
 }
@@ -1394,6 +1396,48 @@ async function publishDraft(){
 
 
 let _seedChecked = false;
+let _seedV2Checked = false;
+async function ensureSeedListeningSpeaking(env) {
+  if (_seedV2Checked || !env?.DB) return;
+  try {
+    const flag = await env.DB.prepare(
+      "SELECT value_json FROM app_config WHERE key = 'seed_content_v2'"
+    ).first();
+    if (flag) {
+      _seedV2Checked = true;
+      return;
+    }
+    const ts = nowIso();
+    const stmts = [];
+    for (const l of SEED_LISTENING) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO content_items (collection, item_id, slug, payload_json, updated_at)
+           VALUES ('listening', ?, ?, ?, ?)`
+        ).bind(l.id, l.id, JSON.stringify({ ...l, created_at: ts }), ts)
+      );
+    }
+    for (const s of SEED_SPEAKING) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO content_items (collection, item_id, slug, payload_json, updated_at)
+           VALUES ('speaking', ?, ?, ?, ?)`
+        ).bind(s.id, s.id, JSON.stringify({ ...s, created_at: ts }), ts)
+      );
+    }
+    stmts.push(
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO app_config (key, value_json, updated_at)
+         VALUES ('seed_content_v2', ?, ?)`
+      ).bind(JSON.stringify({ listening: SEED_LISTENING.length, speaking: SEED_SPEAKING.length, at: ts }), ts)
+    );
+    await env.DB.batch(stmts);
+    _seedV2Checked = true;
+  } catch (err) {
+    console.warn('seed_v2 error:', err);
+  }
+}
+
 async function ensureSeedContent(env) {
   if (_seedChecked || !env?.DB) return;
   try {
@@ -3222,17 +3266,19 @@ export default {
 
       if (path === '/v1/snapshot') {
         await ensureSeedContent(env);
-        const [counts, articles, grammar, listening, media, playlists, shop, stats] = await Promise.all([
+        await ensureSeedListeningSpeaking(env);
+        const [counts, articles, grammar, listening, speaking, media, playlists, shop, stats] = await Promise.all([
           getCounts(env),
           readCollection(env, 'articles'),
           readCollection(env, 'grammar'),
           readCollection(env, 'listening'),
+          readCollection(env, 'speaking'),
           listCombinedMedia(env),
           readCollection(env, 'playlists'),
           readCollection(env, 'shop'),
           readCollection(env, 'stats'),
         ]);
-        return json({ ok: true, counts, articles, grammar, listening, media, playlists, shop, stats }, 200, 60);
+        return json({ ok: true, counts, articles, grammar, listening, speaking, media, playlists, shop, stats }, 200, 60);
       }
 
       if (path === '/v1/articles') { await ensureSeedContent(env); return json({ ok: true, items: await readCollection(env, 'articles') }, 200, 60); }
@@ -3247,7 +3293,8 @@ export default {
       }
 
       if (path === '/v1/grammar') { await ensureSeedContent(env); return json({ ok: true, items: await readCollection(env, 'grammar') }, 200, 60); }
-      if (path === '/v1/listening') return json({ ok: true, items: await readCollection(env, 'listening') }, 200, 60);
+      if (path === '/v1/listening') { await ensureSeedListeningSpeaking(env); return json({ ok: true, items: await readCollection(env, 'listening') }, 200, 60); }
+      if (path === '/v1/speaking') { await ensureSeedListeningSpeaking(env); return json({ ok: true, items: await readCollection(env, 'speaking') }, 200, 60); }
       if (path === '/v1/media') {
         const items = await listCombinedMedia(env);
         return json({ ok: true, items, playlists: await readCollection(env, 'playlists'), r2_bound: Boolean(env.MEDIA_R2) }, 200, 30);
