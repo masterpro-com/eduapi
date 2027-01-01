@@ -1,0 +1,114 @@
+{
+  "pack": "Article",
+  "base_url": "https://media.uzarticle.online/official-emojis/article",
+  "items": [
+    {
+      "id": "logo_pure",
+      "label": "Article",
+      "file": "logo_pure.png",
+      "media_type": "image",
+      "tint": "#0066FF",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_adaptive",
+      "label": "Adaptive",
+      "file": "logo_adaptive.png",
+      "media_type": "image",
+      "tint": "#38BDF8",
+      "adaptive": true,
+      "animated": false
+    },
+    {
+      "id": "logo_rainbow",
+      "label": "Rainbow",
+      "file": "logo_rainbow.png",
+      "media_type": "image",
+      "tint": "#EC4899",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_gold",
+      "label": "Gold",
+      "file": "logo_gold.png",
+      "media_type": "image",
+      "tint": "#F59E0B",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_emerald",
+      "label": "Emerald",
+      "file": "logo_emerald.png",
+      "media_type": "image",
+      "tint": "#10B981",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_crimson",
+      "label": "Crimson",
+      "file": "logo_crimson.png",
+      "media_type": "image",
+      "tint": "#E11D48",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_violet",
+      "label": "Violet",
+      "file": "logo_violet.png",
+      "media_type": "image",
+      "tint": "#7C3AED",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_sunset",
+      "label": "Sunset",
+      "file": "logo_sunset.png",
+      "media_type": "image",
+      "tint": "#F97316",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_cyan",
+      "label": "Cyan",
+      "file": "logo_cyan.png",
+      "media_type": "image",
+      "tint": "#06B6D4",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_midnight",
+      "label": "Midnight",
+      "file": "logo_midnight.png",
+      "media_type": "image",
+      "tint": "#475569",
+      "adaptive": false,
+      "animated": false
+    },
+    {
+      "id": "logo_anim_pulse",
+      "label": "Pulse",
+      "file": "logo_anim_pulse.gif",
+      "media_type": "gif",
+      "tint": "#0066FF",
+      "adaptive": false,
+      "animated": true
+    },
+    {
+      "id": "logo_anim_prism",
+      "label": "Prism",
+      "file": "logo_anim_prism.gif",
+      "media_type": "gif",
+      "tint": "#A855F7",
+      "adaptive": false,
+      "animated": true
+    }
+  ]
+}
