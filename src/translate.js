@@ -47,9 +47,15 @@ async function callGoogleAi(apiKey, model, prompt) {
     throw err;
   }
   const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts
-    ?.map((p) => (typeof p?.text === 'string' ? p.text : ''))
+  const parts = Array.isArray(data?.candidates?.[0]?.content?.parts)
+    ? data.candidates[0].content.parts
+    : [];
+  const answerParts = parts.filter((p) => typeof p?.text === 'string' && !p.thought);
+  const text = (answerParts.length > 0 ? answerParts : parts)
+    .map((p) => (typeof p?.text === 'string' ? p.text : ''))
     .join('')
+    .trim()
+    .replace(/^["'“”]+|["'“”]+$/g, '')
     .trim();
   if (!text) throw new Error('Empty translation response');
   return text;
@@ -79,7 +85,7 @@ export async function handleTranslate(request, env, json) {
   const sourceLang = String(body?.sourceLang || 'auto').trim().toLowerCase().slice(0, 16) || 'auto';
   const context = typeof body?.context === 'string' ? body.context.trim().slice(0, MAX_CTX_LEN) : '';
 
-  const cacheKey = await sha256Hex(`${sourceLang}|${targetLang}|${rawText.toLowerCase()}|${context.toLowerCase()}`);
+  const cacheKey = await sha256Hex(`v2|${sourceLang}|${targetLang}|${rawText.toLowerCase()}|${context.toLowerCase()}`);
 
   try {
     await ensureCacheTable(env.DB);
