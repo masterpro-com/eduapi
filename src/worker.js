@@ -1,4 +1,5 @@
 import { handleWordChain } from './word-chain.js';
+import { handleTranslate } from './translate.js';
 import { SEED_ARTICLES, SEED_GRAMMAR, SEED_LISTENING, SEED_SPEAKING } from './seed-content.js';
 /**
  * eduapi.uzarticle.online — Dedicated Backend for Article Edu (Cloudflare Worker + D1 SQLite)
@@ -3416,6 +3417,10 @@ export default {
             },
           },
         ], 200, 3600);
+      }
+
+      if (path === '/v1/translate' || path === '/api/translate') {
+        return await handleTranslate(request, env, json);
       }
 
       if (path.startsWith('/v1/word-chain') || path.startsWith('/w/')) {
