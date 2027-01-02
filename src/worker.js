@@ -435,25 +435,25 @@ async function generateBotReply(env, roomId, userText) {
   }
 
   if (roomId === 'ai_assistant') {
-    const apiKey = String(env.GEMINI_API_KEY || '').trim();
-    if (apiKey) {
+    // UzFPS AI chat exclusively uses Cloudflare Workers AI (env.AI)
+    // so highlight-to-translate (GEMINI_API_KEY) keeps its own separate quota.
+    if (env.AI && typeof env.AI.run === 'function') {
       try {
-        const resp = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              system_instruction: { parts: [{ text: 'You are UzFPS AI, a concise, encouraging English and IELTS tutor inside the Article Edu Android app. Reply clearly in 2-5 short sentences.' }] },
-              contents: [{ parts: [{ text: clean }] }],
-            }),
-          }
-        );
-        if (resp.ok) {
-          const data = await resp.json();
-          const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (txt && txt.trim()) return txt.trim().slice(0, 1800);
-        }
+        const model = String(env.UZFPS_AI_MODEL || '@cf/meta/llama-3.1-8b-instruct').trim();
+        const result = await env.AI.run(model, {
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are UzFPS AI, a concise, encouraging English and IELTS tutor inside the Article Edu app. Reply in the same language as the user (Uzbek or English) in 2-5 clear, short sentences.',
+            },
+            { role: 'user', content: clean.slice(0, 1500) },
+          ],
+          max_tokens: 320,
+          temperature: 0.4,
+        });
+        const txt = String(result?.response || result?.text || '').trim();
+        if (txt) return txt.slice(0, 1800);
       } catch {
         // fall through to built-in reply
       }

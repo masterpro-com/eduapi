@@ -35,8 +35,8 @@ async function callGoogleAi(apiKey, model, prompt) {
     body: JSON.stringify({
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
-        temperature: 0.2,
-        maxOutputTokens: 512,
+        temperature: 0.1,
+        maxOutputTokens: 256,
       },
     }),
   });

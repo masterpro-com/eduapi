@@ -18,3 +18,6 @@ bucket_name = "article"
 
 [vars]
 MEDIA_BASE_URL = "https://media.uzarticle.online"
+
+[ai]
+binding = "AI"
