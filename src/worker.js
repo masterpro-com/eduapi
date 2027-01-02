@@ -437,10 +437,9 @@ async function generateBotReply(env, roomId, userText) {
   if (roomId === 'ai_assistant') {
     // UzFPS AI chat exclusively uses Cloudflare Workers AI (env.AI)
     // so highlight-to-translate (GEMINI_API_KEY) keeps its own separate quota.
-    if (!env.AI) return 'AI binding topilmadi (Cloudflare -> Settings -> Bindings -> Workers AI: AI qo\'shing).';
     if (env.AI && typeof env.AI.run === 'function') {
       try {
-        const model = String(env.UZFPS_AI_MODEL || '@cf/meta/llama-3.1-8b-instruct').trim();
+        const model = String(env.UZFPS_AI_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast').trim();
         const result = await env.AI.run(model, {
           messages: [
             {
@@ -469,8 +468,8 @@ async function generateBotReply(env, roomId, userText) {
         });
         const txt = String(result?.response || result?.text || '').trim();
         if (txt) return txt.slice(0, 1800);
-      } catch (e) {
-        return `AI debug error: ${String(e?.message || e)}`;
+      } catch {
+        // fall through to built-in reply
       }
     }
     if (lower.includes('grammar')) {
